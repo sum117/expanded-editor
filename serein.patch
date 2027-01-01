@@ -1,0 +1,2148 @@
+diff --git a/apps/desktop/src/app_settings.rs b/apps/desktop/src/app_settings.rs
+index 2a133f6b..17db1530 100644
+--- a/apps/desktop/src/app_settings.rs
++++ b/apps/desktop/src/app_settings.rs
+@@ -120,6 +120,7 @@ impl Settings {
+ 			reduce_motion: ui.reduce_motion,
+ 			dm_call_heights: ui.dm_call_heights,
+ 			split_chat_widths: ui.split_chat_widths,
++			writing: ui.expanded_editor.preferences,
+ 			show_device_indicator: ui.show_device_indicator,
+ 			screen_share_border_safe: ui.screen_share_va.force_non_amd,
+ 			screen_share_amd_single_pass: ui.screen_share_va.amd_single_pass,
+@@ -201,6 +202,7 @@ impl Settings {
+ 		ui.reduce_motion = value.reduce_motion;
+ 		ui.dm_call_heights = value.dm_call_heights;
+ 		ui.split_chat_widths = value.split_chat_widths;
++		ui.expanded_editor.preferences = value.writing;
+ 		ui.show_device_indicator = value.show_device_indicator;
+ 		ui.screen_share_va.force_non_amd = value.screen_share_border_safe;
+ 		ui.screen_share_va.amd_single_pass = value.screen_share_amd_single_pass;
+diff --git a/apps/desktop/src/cache.rs b/apps/desktop/src/cache.rs
+index 70d63b88..4f503e3a 100644
+--- a/apps/desktop/src/cache.rs
++++ b/apps/desktop/src/cache.rs
+@@ -257,7 +257,7 @@ impl Cache {
+ 				message_bytes(messages)
+ 			}
+ 			Operation::SaveDraft { content, .. } => {
+-				if content.len() > 8192 {
++				if content.len() > local_store::MAX_DRAFTS_BYTES {
+ 					return false;
+ 				}
+ 				content.capacity()
+diff --git a/apps/desktop/src/font_import.rs b/apps/desktop/src/font_import.rs
+index 59896c31..ebedae7e 100644
+--- a/apps/desktop/src/font_import.rs
++++ b/apps/desktop/src/font_import.rs
+@@ -65,24 +65,76 @@ pub fn load(
+ 	receive
+ }
+ 
++/// Regular and bold faces of the first installed family for `face`; `None` without one.
++pub type Writing = Option<[CustomFont; 2]>;
++
++/// Load the expanded editor's installed faces off the UI thread.
++pub fn load_writing(
++	runtime: &tokio::runtime::Runtime,
++	ctx: &eframe::egui::Context,
++) -> mpsc::Receiver<Vec<(model::WritingFace, Writing)>> {
++	let (send, receive) = mpsc::sync_channel(1);
++	let ctx = ctx.clone();
++	runtime.spawn(async move {
++		let faces = tokio::task::spawn_blocking(|| {
++			model::WritingFace::ALL
++				.into_iter()
++				.filter(|face| !ui::fonts::writing_families(*face).is_empty())
++				.map(|face| {
++					let fonts = ui::fonts::writing_families(face).iter().find_map(|name| {
++						let read = |weight| read_face((*name).to_owned(), weight, false).ok();
++						Some([read(400.0)?, read(700.0)?])
++					});
++					(face, fonts)
++				})
++				.collect()
++		})
++		.await
++		.unwrap_or_default();
++		let _ = send.send(faces);
++		ctx.request_repaint();
++	});
++	receive
++}
++
+ fn read_family(name: String, light: bool) -> Result<CustomFont, &'static str> {
++	read_face(name, if light { 300.0 } else { 400.0 }, light)
++}
++
++fn read_face(name: String, target: f32, light: bool) -> Result<CustomFont, &'static str> {
+ 	let mut collection = collection();
+ 	let family = collection
+ 		.family_by_name(&name)
+ 		.ok_or("This font is no longer installed.")?;
+-	let target = if light { 300.0 } else { 400.0 };
+-	let font = family
+-		.fonts()
+-		.iter()
+-		.filter(|font| font.style() == fontique::FontStyle::Normal)
+-		.min_by_key(|font| {
+-			(
+-				(font.width().ratio() - 1.0).abs().to_bits(),
+-				// Light means lighter than regular, even when 400 is closer to 300, as beside 100.
+-				light && font.weight().value() >= 400.0,
+-				(font.weight().value() - target).abs().to_bits(),
+-			)
+-		})
++	let distance = |font: &fontique::FontInfo| {
++		(
++			(font.width().ratio() - 1.0).abs().to_bits(),
++			// Light means lighter than regular, even when 400 is closer to 300, as beside 100.
++			light && font.weight().value() >= 400.0,
++			(font.weight().value() - target).abs().to_bits(),
++		)
++	};
++	let upright = || {
++		family
++			.fonts()
++			.iter()
++			.filter(|font| font.style() == fontique::FontStyle::Normal)
++	};
++	let closest = upright().map(distance).min();
++	let mut closest: Vec<_> = upright()
++		.filter(|font| Some(distance(font)) == closest)
++		.collect();
++	// Some families, such as iA Writer, give every file the same weight and only flag the bold one.
++	if closest.len() > 1 {
++		closest.sort_by_key(|font| {
++			font.load(None).is_none_or(|blob| {
++				ui::fonts::is_bold(blob.as_ref(), font.index()) != (target >= 600.0)
++			})
++		});
++	}
++	let font = closest
++		.first()
++		.copied()
+ 		.or_else(|| family.default_font())
+ 		.ok_or("This font has no usable style.")?;
+ 	let blob = font.load(None).ok_or("Could not read the font.")?;
+diff --git a/apps/desktop/src/main.rs b/apps/desktop/src/main.rs
+index 3f79b129..21f98300 100644
+--- a/apps/desktop/src/main.rs
++++ b/apps/desktop/src/main.rs
+@@ -1243,6 +1243,8 @@ struct Desktop {
+ 	/// Whether the applied custom font's light face was requested, and its pending load.
+ 	font_light: bool,
+ 	font_light_load: Option<std::sync::mpsc::Receiver<font_import::Selected>>,
++	writing_fonts:
++		Option<std::sync::mpsc::Receiver<Vec<(model::WritingFace, font_import::Writing)>>>,
+ 	font_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+ 	updater: updater::Updater,
+ 	game_activity: toggle_setting::Settings,
+@@ -3094,6 +3096,7 @@ impl Desktop {
+ 			font_picker: None,
+ 			font_light: false,
+ 			font_light_load: None,
++			writing_fonts: None,
+ 			font_families: None,
+ 			updater: updater::Updater::new(
+ 				demo,
+@@ -3531,6 +3534,19 @@ impl Desktop {
+ 	}
+ 	fn sync_fonts(&mut self, ctx: &egui::Context) {
+ 		self.sync_light_font(ctx);
++		if std::mem::take(&mut self.messaging.expanded_editor.faces_wanted) {
++			self.writing_fonts = Some(font_import::load_writing(&self.runtime, ctx));
++		}
++		if let Some(faces) = &self.writing_fonts
++			&& let Ok(faces) = faces.try_recv()
++		{
++			self.writing_fonts = None;
++			for (face, fonts) in faces {
++				if let Some(fonts) = fonts {
++					ui::fonts::apply_writing(ctx, face, &fonts);
++				}
++			}
++		}
+ 		if let Some(picker) = &self.font_picker {
+ 			let result = match picker.try_recv() {
+ 				Ok(result) => Some(result),
+diff --git a/crates/local-store/src/lib.rs b/crates/local-store/src/lib.rs
+index 1c653c38..bb740824 100644
+--- a/crates/local-store/src/lib.rs
++++ b/crates/local-store/src/lib.rs
+@@ -87,6 +87,13 @@ pub struct LocalStore(Connection);
+ /// app_preferences table check mirrors this bound.
+ pub const MAX_APP_PREFERENCES_BYTES: usize = 16384;
+ 
++/// Longest draft the `drafts` table holds.
++const MAX_SHORT_DRAFT_BYTES: usize = 8192;
++/// All drafts of this device together, which also bounds a single one.
++pub const MAX_DRAFTS_BYTES: usize = 2 * 1024 * 1024;
++/// Where short and long drafts are kept, in that order.
++const DRAFT_TABLES: [&str; 2] = ["drafts", "long_drafts"];
++
+ /// Device-local controls, bounded independently of account caches.
+ #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ #[serde(default)]
+@@ -225,6 +232,8 @@ pub struct AppPreferences {
+ 	/// Dragged width of the column beside a conversation, for a thread or post and for a voice
+ 	/// channel's chat; 0 fits it to the window.
+ 	pub split_chat_widths: [u16; 2],
++	/// Typeface, text size and word goals of the expanded editor.
++	pub writing: model::WritingPreferences,
+ }
+ impl Default for AppPreferences {
+ 	fn default() -> Self {
+@@ -293,6 +302,7 @@ impl Default for AppPreferences {
+ 			reduce_motion: model::ReduceMotion::System,
+ 			dm_call_heights: [0; 2],
+ 			split_chat_widths: [0; 2],
++			writing: Default::default(),
+ 		}
+ 	}
+ }
+@@ -338,6 +348,7 @@ impl AppPreferences {
+ 			&& self.keybinds.is_valid()
+ 			&& self.image_cache.is_valid()
+ 			&& self.text_sizes.is_valid()
++			&& self.writing.is_valid()
+ 			// Bounded only: an unusable saved route is reported in Settings > Network and
+ 			// pauses Discord requests, without discarding every other preference.
+ 			&& self.network_bypass.proxy_url.len() <= model::network_bypass::MAX_URL_LEN
+@@ -502,6 +513,7 @@ impl LocalStore {
+             CREATE TABLE IF NOT EXISTS channels(account TEXT NOT NULL,channel TEXT NOT NULL,touched INTEGER NOT NULL,PRIMARY KEY(account,channel));
+             CREATE TABLE IF NOT EXISTS history_starts(account TEXT NOT NULL,channel TEXT NOT NULL,first TEXT NOT NULL CHECK(length(first) BETWEEN 1 AND 20),PRIMARY KEY(account,channel));
+             CREATE TABLE IF NOT EXISTS drafts(account TEXT NOT NULL,channel TEXT NOT NULL,content TEXT NOT NULL,PRIMARY KEY(account,channel));
++            CREATE TABLE IF NOT EXISTS long_drafts(account TEXT NOT NULL,channel TEXT NOT NULL,content TEXT NOT NULL,PRIMARY KEY(account,channel));
+             CREATE TABLE IF NOT EXISTS appearance(singleton INTEGER PRIMARY KEY CHECK(singleton=1),theme TEXT NOT NULL CHECK(theme IN ('light','dark')));
+             CREATE TABLE IF NOT EXISTS theme_variant(singleton INTEGER PRIMARY KEY CHECK(singleton=1),variant TEXT NOT NULL CHECK(length(variant) BETWEEN 1 AND 32));
+             CREATE TABLE IF NOT EXISTS gif_favorites(account TEXT NOT NULL,position INTEGER NOT NULL CHECK(typeof(position)='integer' AND position BETWEEN 0 AND 3999),id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 64),title TEXT NOT NULL CHECK(length(title) <= 256),url TEXT NOT NULL CHECK(length(url) BETWEEN 1 AND 512),preview TEXT NOT NULL CHECK(length(preview) BETWEEN 1 AND 512),width INTEGER NOT NULL CHECK(typeof(width)='integer' AND width BETWEEN 1 AND 4096),height INTEGER NOT NULL CHECK(typeof(height)='integer' AND height BETWEEN 1 AND 4096),PRIMARY KEY(account,position));
+@@ -1782,48 +1794,57 @@ impl LocalStore {
+ 		}
+ 		Ok(messages)
+ 	}
++	/// A draft longer than [`MAX_SHORT_DRAFT_BYTES`] has its own table: a version that does not
++	/// know long drafts refuses every draft once one in `drafts` is over that length.
+ 	pub fn save_draft(&mut self, account: Id, channel: Id, content: &str) -> Result<()> {
+-		if content.len() > 8192 {
++		if content.len() > MAX_DRAFTS_BYTES {
+ 			return Err(StoreError::Capacity);
+ 		}
+ 		let transaction = self.0.transaction()?;
+-		transaction.execute(
+-			"DELETE FROM drafts WHERE account=?1 AND channel=?2",
+-			params![account.to_string(), channel.to_string()],
+-		)?;
+-		if !content.is_empty() {
++		for table in DRAFT_TABLES {
+ 			transaction.execute(
+-				"INSERT INTO drafts VALUES(?1,?2,?3)",
++				&format!("DELETE FROM {table} WHERE account=?1 AND channel=?2"),
++				params![account.to_string(), channel.to_string()],
++			)?;
++		}
++		if !content.is_empty() {
++			let table = DRAFT_TABLES[usize::from(content.len() > MAX_SHORT_DRAFT_BYTES)];
++			transaction.execute(
++				&format!("INSERT INTO {table} VALUES(?1,?2,?3)"),
+ 				params![account.to_string(), channel.to_string(), content],
+ 			)?;
+ 		}
+ 		let (count, bytes): (i64, i64) = transaction.query_row(
+-			"SELECT count(*),coalesce(sum(length(CAST(content AS BLOB))),0) FROM drafts",
++			"SELECT count(*),coalesce(sum(length(CAST(content AS BLOB))),0) FROM (SELECT content FROM drafts UNION ALL SELECT content FROM long_drafts)",
+ 			[],
+ 			|r| Ok((r.get(0)?, r.get(1)?)),
+ 		)?;
+-		if count > 64 || bytes > 2 * 1024 * 1024 {
++		if count > 64 || bytes > MAX_DRAFTS_BYTES as i64 {
+ 			return Err(StoreError::Capacity);
+ 		}
+ 		transaction.commit()?;
+ 		Ok(())
+ 	}
+ 	pub fn load_drafts(&self, account: Id) -> Result<BTreeMap<Id, String>> {
+-		let mut query = self
+-			.0
+-			.prepare("SELECT channel,content FROM drafts WHERE account=?1 LIMIT 64")?;
+-		let rows = query.query_map([account.to_string()], |r| {
+-			Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+-		})?;
+ 		let mut drafts = BTreeMap::new();
+ 		let mut bytes = 0;
+-		for row in rows {
+-			let (id, content) = row?;
+-			bytes += content.len();
+-			if bytes > 2 * 1024 * 1024 || content.len() > 8192 {
+-				return Err(StoreError::Capacity);
++		for table in DRAFT_TABLES {
++			let mut query = self.0.prepare(&format!(
++				"SELECT channel,content FROM {table} WHERE account=?1 LIMIT 64"
++			))?;
++			let rows = query.query_map([account.to_string()], |r| {
++				Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
++			})?;
++			for row in rows {
++				let (id, content) = row?;
++				bytes += content.len();
++				if bytes > MAX_DRAFTS_BYTES {
++					return Err(StoreError::Capacity);
++				}
++				let channel = id.parse().map_err(|_| StoreError::Incompatible)?;
++				// An older version that saved a newer short draft left the long one behind.
++				drafts.entry(channel).or_insert(content);
+ 			}
+-			drafts.insert(id.parse().map_err(|_| StoreError::Incompatible)?, content);
+ 		}
+ 		Ok(drafts)
+ 	}
+@@ -2050,6 +2071,7 @@ impl LocalStore {
+ 			"channels",
+ 			"history_starts",
+ 			"drafts",
++			"long_drafts",
+ 			"gif_favorites",
+ 			"channel_preferences",
+ 			"account_presence",
+@@ -2806,6 +2828,12 @@ mod tests {
+ 			steady_refresh_prompted: true,
+ 			dm_call_heights: [260, 540],
+ 			split_chat_widths: [480, 0],
++			writing: model::WritingPreferences {
++				face: model::WritingFace::Writer,
++				size: 22,
++				goal: Some(2),
++				..Default::default()
++			},
+ 			grouped_plugins: vec!["synthetic-words".into()],
+ 			plugin_bar_left: true,
+ 			..Default::default()
+@@ -4374,6 +4402,22 @@ mod tests {
+ 			store.load_drafts(Id(1)).unwrap()[&Id(20)],
+ 			"synthetic draft"
+ 		);
++		// A long draft stays out of the table whose readers refuse it, in both directions.
++		let long = "x".repeat(MAX_SHORT_DRAFT_BYTES + 1);
++		store.save_draft(Id(1), Id(20), &long).unwrap();
++		let short = |store: &LocalStore| -> i64 {
++			store
++				.0
++				.query_row("SELECT count(*) FROM drafts WHERE account='1'", [], |row| {
++					row.get(0)
++				})
++				.unwrap()
++		};
++		assert_eq!(short(&store), 0);
++		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(20)], long);
++		store.save_draft(Id(1), Id(20), "synthetic draft").unwrap();
++		assert_eq!(short(&store), 1);
++		assert_eq!(store.load_drafts(Id(1)).unwrap().len(), 1);
+ 		for channel in 1..=30 {
+ 			let mut message = Message {
+ 				poll: None,
+diff --git a/crates/model/src/keybinds.rs b/crates/model/src/keybinds.rs
+index 7c87479c..f8530a67 100644
+--- a/crates/model/src/keybinds.rs
++++ b/crates/model/src/keybinds.rs
+@@ -96,6 +96,7 @@ pub enum KeybindAction {
+ 	SendMessage,
+ 	InsertNewLine,
+ 	EditLastMessage,
++	OpenExpandedEditor,
+ 	Bold,
+ 	Italic,
+ 	Underline,
+@@ -111,7 +112,7 @@ pub enum KeybindAction {
+ }
+ 
+ impl KeybindAction {
+-	pub const ALL: [Self; 33] = [
++	pub const ALL: [Self; 34] = [
+ 		Self::ShowShortcuts,
+ 		Self::OpenSettings,
+ 		Self::SwitchConversation,
+@@ -133,6 +134,7 @@ impl KeybindAction {
+ 		Self::SendMessage,
+ 		Self::InsertNewLine,
+ 		Self::EditLastMessage,
++		Self::OpenExpandedEditor,
+ 		Self::Bold,
+ 		Self::Italic,
+ 		Self::Underline,
+@@ -170,6 +172,7 @@ impl KeybindAction {
+ 			Self::SendMessage => "Send Message",
+ 			Self::InsertNewLine => "Insert New Line",
+ 			Self::EditLastMessage => "Edit Last Editable Message",
++			Self::OpenExpandedEditor => "Open Expanded Editor",
+ 			Self::Bold => "Bold",
+ 			Self::Italic => "Italic",
+ 			Self::Underline => "Underline",
+@@ -194,6 +197,7 @@ impl KeybindAction {
+ 				| Self::CopyIssueDiagnostics
+ 				| Self::OpenEmojiPicker
+ 				| Self::ToggleServerList
++				| Self::OpenExpandedEditor
+ 		)
+ 	}
+ 
+@@ -237,6 +241,9 @@ pub struct Keybinds {
+ 	pub send_message: KeyChord,
+ 	pub insert_new_line: KeyChord,
+ 	pub edit_last_message: KeyChord,
++	/// Missing from profiles saved before the action existed; see [`Keybinds::settle_new_actions`].
++	#[serde(default = "unset_chord")]
++	pub open_expanded_editor: KeyChord,
+ 	pub bold: KeyChord,
+ 	pub italic: KeyChord,
+ 	pub underline: KeyChord,
+@@ -350,6 +357,7 @@ impl Default for Keybinds {
+ 			send_message: KeyChord::new("Enter", 0),
+ 			insert_new_line: KeyChord::new("Enter", SHIFT),
+ 			edit_last_message: KeyChord::new("ArrowUp", 0),
++			open_expanded_editor: KeyChord::new("O", PRIMARY | SHIFT),
+ 			bold: KeyChord::new("B", PRIMARY),
+ 			italic: KeyChord::new("I", PRIMARY),
+ 			underline: KeyChord::new("U", PRIMARY),
+@@ -406,6 +414,13 @@ impl Keybinds {
+ 				.is_some();
+ 			self.open_settings = if taken { KeyChord::new("", 0) } else { chord };
+ 		}
++		if self.open_expanded_editor == unset_chord() {
++			let chord = Self::default().open_expanded_editor;
++			let taken = self
++				.conflict(&chord, Some(KeybindAction::OpenExpandedEditor), None)
++				.is_some();
++			self.open_expanded_editor = if taken { KeyChord::new("", 0) } else { chord };
++		}
+ 	}
+ 
+ 	pub fn chord(&self, action: KeybindAction) -> &KeyChord {
+@@ -431,6 +446,7 @@ impl Keybinds {
+ 			KeybindAction::SendMessage => &self.send_message,
+ 			KeybindAction::InsertNewLine => &self.insert_new_line,
+ 			KeybindAction::EditLastMessage => &self.edit_last_message,
++			KeybindAction::OpenExpandedEditor => &self.open_expanded_editor,
+ 			KeybindAction::Bold => &self.bold,
+ 			KeybindAction::Italic => &self.italic,
+ 			KeybindAction::Underline => &self.underline,
+@@ -469,6 +485,7 @@ impl Keybinds {
+ 			KeybindAction::SendMessage => &mut self.send_message,
+ 			KeybindAction::InsertNewLine => &mut self.insert_new_line,
+ 			KeybindAction::EditLastMessage => &mut self.edit_last_message,
++			KeybindAction::OpenExpandedEditor => &mut self.open_expanded_editor,
+ 			KeybindAction::Bold => &mut self.bold,
+ 			KeybindAction::Italic => &mut self.italic,
+ 			KeybindAction::Underline => &mut self.underline,
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index ac49e870..1aad8012 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -37,6 +37,8 @@ pub mod server_roles;
+ pub mod server_settings;
+ pub mod server_tools;
+ pub use reading_preferences::{ReadingPreferences, SpoilerMediaStyle, TextSizes};
++mod writing_preferences;
++pub use writing_preferences::{WritingFace, WritingPreferences};
+ mod composer_tweaks;
+ mod reduce_motion;
+ pub use composer_tweaks::{
+diff --git a/crates/model/src/writing_preferences.rs b/crates/model/src/writing_preferences.rs
+new file mode 100644
+index 00000000..16b4642e
+--- /dev/null
++++ b/crates/model/src/writing_preferences.rs
+@@ -0,0 +1,60 @@
++/// Typeface of the expanded editor's writing column.
++#[derive(
++	Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
++)]
++#[serde(rename_all = "snake_case")]
++pub enum WritingFace {
++	/// The interface font.
++	#[default]
++	Interface,
++	/// An installed book face.
++	Serif,
++	/// An installed iA Writer face.
++	Writer,
++	/// The code font.
++	Mono,
++}
++
++impl WritingFace {
++	pub const ALL: [Self; 4] = [Self::Interface, Self::Serif, Self::Writer, Self::Mono];
++}
++
++/// Device-local controls of the expanded editor.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(default)]
++pub struct WritingPreferences {
++	pub face: WritingFace,
++	/// Text size of the writing column, in points.
++	pub size: u8,
++	/// Word goals, shortest first.
++	pub goals: [u16; 3],
++	/// The goal in use, as an index into `goals`.
++	pub goal: Option<u8>,
++	/// Show the recent messages beside the text.
++	pub recent: bool,
++}
++
++impl Default for WritingPreferences {
++	fn default() -> Self {
++		Self {
++			face: WritingFace::Interface,
++			size: 17,
++			goals: [1000, 2000, 2500],
++			goal: None,
++			recent: false,
++		}
++	}
++}
++
++impl WritingPreferences {
++	pub const SIZES: [u8; 6] = [15, 16, 17, 18, 20, 22];
++	pub const GOALS: std::ops::RangeInclusive<u16> = 100..=20000;
++
++	pub fn is_valid(self) -> bool {
++		(Self::SIZES[0]..=Self::SIZES[Self::SIZES.len() - 1]).contains(&self.size)
++			&& self.goals.iter().all(|goal| Self::GOALS.contains(goal))
++			&& self
++				.goal
++				.is_none_or(|goal| usize::from(goal) < self.goals.len())
++	}
++}
+diff --git a/crates/ui/locales/ca/main.ftl b/crates/ui/locales/ca/main.ftl
+index 8c2dbe8e..4d7c2b38 100644
+--- a/crates/ui/locales/ca/main.ftl
++++ b/crates/ui/locales/ca/main.ftl
+@@ -7365,3 +7365,65 @@ inbox-mention-count =
+     }
+ inbox-unreads = No llegits
+ inbox-mark-visible-read = Marca els visibles com a llegits
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Editor ampliat
++expanded-editor-write = Escriu
++expanded-editor-preview = Previsualització
++expanded-editor-typeface = Tipus de lletra
++expanded-editor-typeface-and-size = Tipus i mida de lletra
++expanded-editor-face-interface = Interfície
++expanded-editor-face-serif = Amb serifa
++expanded-editor-face-writer = Escriptor
++expanded-editor-face-mono = Monoespaiada
++expanded-editor-size = Mida
++expanded-editor-smaller = Text més petit
++expanded-editor-larger = Text més gran
++expanded-editor-word-goals = Objectius de paraules
++expanded-editor-goal-none = Sense objectiu de paraules
++expanded-editor-goal = Objectiu: { $number } paraules
++expanded-editor-goal-reached = Objectiu assolit
++expanded-editor-recent = Missatges recents
++expanded-editor-recent-empty = Encara no hi ha missatges aquí
++expanded-editor-quote-message = Cita aquest missatge
++expanded-editor-calm = Mode tranquil
++expanded-editor-leave-calm = Surt del mode tranquil
++expanded-editor-calm-hint = Esc surt del mode tranquil
++expanded-editor-reading-time = { $minutes } min de lectura
++expanded-editor-draft-saved = Esborrany desat
++expanded-editor-hint = { $keys } per enviar · Esc per tancar
++expanded-editor-hint-sending = Esc atura l’enviament abans del missatge següent
++expanded-editor-send = Envia
++expanded-editor-sending = S’està enviant…
++expanded-editor-sending-part = S’està enviant { $number } de { $total }…
++expanded-editor-next-in = Missatge següent d’aquí a { $time }
++expanded-editor-failed-none = No s’ha enviat res. El text encara és aquí.
++expanded-editor-failed-partial = S’han enviat { $sent } de { $total } missatges. La resta del text encara és aquí.
++expanded-editor-failed-uncertain = És possible que el missatge { $number } ja sigui a la conversa. Comprova-ho abans de tornar-lo a enviar.
++expanded-editor-retry = Torna-ho a provar
++expanded-editor-dismiss = Descarta
++expanded-editor-close = Tanca
++expanded-editor-preview-empty = Encara no hi ha res per previsualitzar
++expanded-editor-part = { $number } de { $total }
++expanded-editor-cut-line = dividit entre línies
++expanded-editor-cut-sentence = dividit a mig paràgraf
++expanded-editor-cut-word = dividit a mitja frase
++expanded-editor-cut-grapheme = dividit a mitja paraula
++expanded-editor-cut-fence = dividit dins d’un bloc de codi
++expanded-editor-heading = Encapçalament
++expanded-editor-subtext = Text petit
++expanded-editor-quote = Cita
++expanded-editor-list = Llista
++expanded-editor-dash = Guió llarg
++expanded-editor-words = { $count ->
++    [one] { $count } paraula
++   *[other] { $count } paraules
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } missatge
++   *[other] { $count } missatges
++}
++expanded-editor-send-messages = { $count ->
++    [one] Envia { $count } missatge
++   *[other] Envia { $count } missatges
++}
+diff --git a/crates/ui/locales/cs/main.ftl b/crates/ui/locales/cs/main.ftl
+index ba570d93..9a860f45 100644
+--- a/crates/ui/locales/cs/main.ftl
++++ b/crates/ui/locales/cs/main.ftl
+@@ -7317,3 +7317,68 @@ inbox-mention-count =
+     }
+ inbox-unreads = Nepřečtené
+ inbox-mark-visible-read = Označit viditelné jako přečtené
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Rozšířený editor
++expanded-editor-write = Psát
++expanded-editor-preview = Náhled
++expanded-editor-typeface = Písmo
++expanded-editor-typeface-and-size = Písmo a velikost
++expanded-editor-face-interface = Rozhraní
++expanded-editor-face-serif = Patkové
++expanded-editor-face-writer = Spisovatelské
++expanded-editor-face-mono = Neproporcionální
++expanded-editor-size = Velikost
++expanded-editor-smaller = Menší text
++expanded-editor-larger = Větší text
++expanded-editor-word-goals = Cíle v počtu slov
++expanded-editor-goal-none = Bez cíle
++expanded-editor-goal = Cíl: { $number } slov
++expanded-editor-goal-reached = Cíl splněn
++expanded-editor-recent = Nedávné zprávy
++expanded-editor-recent-empty = Zatím tu nejsou žádné zprávy
++expanded-editor-quote-message = Citovat tuto zprávu
++expanded-editor-calm = Klidný režim
++expanded-editor-leave-calm = Opustit klidný režim
++expanded-editor-calm-hint = Esc ukončí klidný režim
++expanded-editor-reading-time = { $minutes } min čtení
++expanded-editor-draft-saved = Koncept uložen
++expanded-editor-hint = { $keys } odešle · Esc zavře
++expanded-editor-hint-sending = Esc zastaví před další zprávou
++expanded-editor-send = Odeslat
++expanded-editor-sending = Odesílání…
++expanded-editor-sending-part = Odesílání { $number } z { $total }…
++expanded-editor-next-in = Další zpráva za { $time }
++expanded-editor-failed-none = Nic se neodeslalo. Text tu pořád je.
++expanded-editor-failed-partial = Odesláno zpráv: { $sent } z { $total }. Zbytek textu tu pořád je.
++expanded-editor-failed-uncertain = Zpráva { $number } už možná v konverzaci je. Než ji pošlete znovu, zkontrolujte to.
++expanded-editor-retry = Zkusit znovu
++expanded-editor-dismiss = Zavřít upozornění
++expanded-editor-close = Zavřít
++expanded-editor-preview-empty = Zatím není co zobrazit
++expanded-editor-part = { $number } z { $total }
++expanded-editor-cut-line = rozděleno mezi řádky
++expanded-editor-cut-sentence = rozděleno uprostřed odstavce
++expanded-editor-cut-word = rozděleno uprostřed věty
++expanded-editor-cut-grapheme = rozděleno uprostřed slova
++expanded-editor-cut-fence = rozděleno uvnitř bloku kódu
++expanded-editor-heading = Nadpis
++expanded-editor-subtext = Malý text
++expanded-editor-quote = Citace
++expanded-editor-list = Seznam
++expanded-editor-dash = Dlouhá pomlčka
++expanded-editor-words = { $count ->
++    [one] { $count } slovo
++    [few] { $count } slova
++   *[other] { $count } slov
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } zpráva
++    [few] { $count } zprávy
++   *[other] { $count } zpráv
++}
++expanded-editor-send-messages = { $count ->
++    [one] Odeslat { $count } zprávu
++    [few] Odeslat { $count } zprávy
++   *[other] Odeslat { $count } zpráv
++}
+diff --git a/crates/ui/locales/de/main.ftl b/crates/ui/locales/de/main.ftl
+index fde22dae..cf54e625 100644
+--- a/crates/ui/locales/de/main.ftl
++++ b/crates/ui/locales/de/main.ftl
+@@ -7263,3 +7263,65 @@ inbox-mention-count =
+     }
+ inbox-unreads = Ungelesen
+ inbox-mark-visible-read = Sichtbare als gelesen markieren
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Erweiterter Editor
++expanded-editor-write = Schreiben
++expanded-editor-preview = Vorschau
++expanded-editor-typeface = Schriftart
++expanded-editor-typeface-and-size = Schriftart und Größe
++expanded-editor-face-interface = Oberfläche
++expanded-editor-face-serif = Serif
++expanded-editor-face-writer = Autor
++expanded-editor-face-mono = Festbreite
++expanded-editor-size = Größe
++expanded-editor-smaller = Kleinerer Text
++expanded-editor-larger = Größerer Text
++expanded-editor-word-goals = Wortziele
++expanded-editor-goal-none = Kein Wortziel
++expanded-editor-goal = Ziel: { $number } Wörter
++expanded-editor-goal-reached = Ziel erreicht
++expanded-editor-recent = Letzte Nachrichten
++expanded-editor-recent-empty = Hier gibt es noch keine Nachrichten
++expanded-editor-quote-message = Diese Nachricht zitieren
++expanded-editor-calm = Ruhemodus
++expanded-editor-leave-calm = Ruhemodus verlassen
++expanded-editor-calm-hint = Esc verlässt den Ruhemodus
++expanded-editor-reading-time = { $minutes } Min. Lesezeit
++expanded-editor-draft-saved = Entwurf gespeichert
++expanded-editor-hint = { $keys } zum Senden · Esc zum Schließen
++expanded-editor-hint-sending = Esc hält vor der nächsten Nachricht an
++expanded-editor-send = Senden
++expanded-editor-sending = Wird gesendet…
++expanded-editor-sending-part = { $number } von { $total } wird gesendet…
++expanded-editor-next-in = Nächste Nachricht in { $time }
++expanded-editor-failed-none = Es wurde nichts gesendet. Dein Text ist noch da.
++expanded-editor-failed-partial = { $sent } von { $total } Nachrichten wurden gesendet. Der Rest deines Textes ist noch da.
++expanded-editor-failed-uncertain = Nachricht { $number } ist vielleicht schon in der Unterhaltung. Sieh nach, bevor du sie erneut sendest.
++expanded-editor-retry = Erneut versuchen
++expanded-editor-dismiss = Verwerfen
++expanded-editor-close = Schließen
++expanded-editor-preview-empty = Noch keine Vorschau vorhanden
++expanded-editor-part = { $number } von { $total }
++expanded-editor-cut-line = zwischen zwei Zeilen geteilt
++expanded-editor-cut-sentence = mitten im Absatz geteilt
++expanded-editor-cut-word = mitten im Satz geteilt
++expanded-editor-cut-grapheme = mitten im Wort geteilt
++expanded-editor-cut-fence = in einem Codeblock geteilt
++expanded-editor-heading = Überschrift
++expanded-editor-subtext = Kleiner Text
++expanded-editor-quote = Zitat
++expanded-editor-list = Liste
++expanded-editor-dash = Geviertstrich
++expanded-editor-words = { $count ->
++    [one] { $count } Wort
++   *[other] { $count } Wörter
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } Nachricht
++   *[other] { $count } Nachrichten
++}
++expanded-editor-send-messages = { $count ->
++    [one] { $count } Nachricht senden
++   *[other] { $count } Nachrichten senden
++}
+diff --git a/crates/ui/locales/en-US/main.ftl b/crates/ui/locales/en-US/main.ftl
+index 471e93dd..ef11b65d 100644
+--- a/crates/ui/locales/en-US/main.ftl
++++ b/crates/ui/locales/en-US/main.ftl
+@@ -7367,3 +7367,65 @@ inbox-mention-count =
+     }
+ inbox-unreads = Unreads
+ inbox-mark-visible-read = Mark visible as read
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Expanded Editor
++expanded-editor-write = Write
++expanded-editor-preview = Preview
++expanded-editor-typeface = Typeface
++expanded-editor-typeface-and-size = Typeface and size
++expanded-editor-face-interface = Interface
++expanded-editor-face-serif = Serif
++expanded-editor-face-writer = Writer
++expanded-editor-face-mono = Monospace
++expanded-editor-size = Size
++expanded-editor-smaller = Smaller text
++expanded-editor-larger = Larger text
++expanded-editor-word-goals = Word goals
++expanded-editor-goal-none = No word goal
++expanded-editor-goal = Goal: { $number } words
++expanded-editor-goal-reached = Goal reached
++expanded-editor-recent = Recent messages
++expanded-editor-recent-empty = No messages here yet
++expanded-editor-quote-message = Quote this message
++expanded-editor-calm = Calm mode
++expanded-editor-leave-calm = Leave calm mode
++expanded-editor-calm-hint = Esc leaves calm mode
++expanded-editor-reading-time = { $minutes } min read
++expanded-editor-draft-saved = Draft saved
++expanded-editor-hint = { $keys } to send · Esc to close
++expanded-editor-hint-sending = Esc stops before the next message
++expanded-editor-send = Send
++expanded-editor-sending = Sending…
++expanded-editor-sending-part = Sending { $number } of { $total }…
++expanded-editor-next-in = Next message in { $time }
++expanded-editor-failed-none = Nothing was sent. Your text is still here.
++expanded-editor-failed-partial = { $sent } of { $total } messages were sent. The rest of your text is still here.
++expanded-editor-failed-uncertain = Message { $number } may already be in the conversation. Check before you send it again.
++expanded-editor-retry = Try again
++expanded-editor-dismiss = Dismiss
++expanded-editor-close = Close
++expanded-editor-preview-empty = Nothing to preview yet
++expanded-editor-part = { $number } of { $total }
++expanded-editor-cut-line = split between lines
++expanded-editor-cut-sentence = split mid-paragraph
++expanded-editor-cut-word = split mid-sentence
++expanded-editor-cut-grapheme = split mid-word
++expanded-editor-cut-fence = split inside a code block
++expanded-editor-heading = Heading
++expanded-editor-subtext = Small text
++expanded-editor-quote = Quote
++expanded-editor-list = List
++expanded-editor-dash = Em dash
++expanded-editor-words = { $count ->
++    [one] { $count } word
++   *[other] { $count } words
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } message
++   *[other] { $count } messages
++}
++expanded-editor-send-messages = { $count ->
++    [one] Send { $count } message
++   *[other] Send { $count } messages
++}
+diff --git a/crates/ui/locales/es/main.ftl b/crates/ui/locales/es/main.ftl
+index 5e866aef..c10acde2 100644
+--- a/crates/ui/locales/es/main.ftl
++++ b/crates/ui/locales/es/main.ftl
+@@ -7268,3 +7268,65 @@ inbox-mention-count =
+     }
+ inbox-unreads = No leídos
+ inbox-mark-visible-read = Marcar visibles como leídos
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Editor ampliado
++expanded-editor-write = Escribir
++expanded-editor-preview = Vista previa
++expanded-editor-typeface = Tipo de letra
++expanded-editor-typeface-and-size = Tipo de letra y tamaño
++expanded-editor-face-interface = Interfaz
++expanded-editor-face-serif = Con serifa
++expanded-editor-face-writer = Escritor
++expanded-editor-face-mono = Monoespaciada
++expanded-editor-size = Tamaño
++expanded-editor-smaller = Texto más pequeño
++expanded-editor-larger = Texto más grande
++expanded-editor-word-goals = Objetivos de palabras
++expanded-editor-goal-none = Sin objetivo de palabras
++expanded-editor-goal = Objetivo: { $number } palabras
++expanded-editor-goal-reached = Objetivo alcanzado
++expanded-editor-recent = Mensajes recientes
++expanded-editor-recent-empty = Aún no hay mensajes aquí
++expanded-editor-quote-message = Citar este mensaje
++expanded-editor-calm = Modo tranquilo
++expanded-editor-leave-calm = Salir del modo tranquilo
++expanded-editor-calm-hint = Esc sale del modo tranquilo
++expanded-editor-reading-time = { $minutes } min de lectura
++expanded-editor-draft-saved = Borrador guardado
++expanded-editor-hint = { $keys } para enviar · Esc para cerrar
++expanded-editor-hint-sending = Esc detiene el envío antes del siguiente mensaje
++expanded-editor-send = Enviar
++expanded-editor-sending = Enviando…
++expanded-editor-sending-part = Enviando { $number } de { $total }…
++expanded-editor-next-in = Siguiente mensaje en { $time }
++expanded-editor-failed-none = No se envió nada. Tu texto sigue aquí.
++expanded-editor-failed-partial = Se enviaron { $sent } de { $total } mensajes. El resto del texto sigue aquí.
++expanded-editor-failed-uncertain = Es posible que el mensaje { $number } ya esté en la conversación. Compruébalo antes de volver a enviarlo.
++expanded-editor-retry = Reintentar
++expanded-editor-dismiss = Descartar
++expanded-editor-close = Cerrar
++expanded-editor-preview-empty = Aún no hay nada que mostrar
++expanded-editor-part = { $number } de { $total }
++expanded-editor-cut-line = dividido entre líneas
++expanded-editor-cut-sentence = dividido a mitad de párrafo
++expanded-editor-cut-word = dividido a mitad de frase
++expanded-editor-cut-grapheme = dividido a mitad de palabra
++expanded-editor-cut-fence = dividido dentro de un bloque de código
++expanded-editor-heading = Encabezado
++expanded-editor-subtext = Texto pequeño
++expanded-editor-quote = Cita
++expanded-editor-list = Lista
++expanded-editor-dash = Raya
++expanded-editor-words = { $count ->
++    [one] { $count } palabra
++   *[other] { $count } palabras
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } mensaje
++   *[other] { $count } mensajes
++}
++expanded-editor-send-messages = { $count ->
++    [one] Enviar { $count } mensaje
++   *[other] Enviar { $count } mensajes
++}
+diff --git a/crates/ui/locales/fr/main.ftl b/crates/ui/locales/fr/main.ftl
+index ad6f5ddc..37c21ec2 100644
+--- a/crates/ui/locales/fr/main.ftl
++++ b/crates/ui/locales/fr/main.ftl
+@@ -7273,3 +7273,65 @@ inbox-mention-count =
+     }
+ inbox-unreads = Non lus
+ inbox-mark-visible-read = Marquer les éléments visibles comme lus
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Éditeur étendu
++expanded-editor-write = Écrire
++expanded-editor-preview = Aperçu
++expanded-editor-typeface = Police
++expanded-editor-typeface-and-size = Police et taille
++expanded-editor-face-interface = Interface
++expanded-editor-face-serif = Avec empattements
++expanded-editor-face-writer = Écrivain
++expanded-editor-face-mono = Chasse fixe
++expanded-editor-size = Taille
++expanded-editor-smaller = Texte plus petit
++expanded-editor-larger = Texte plus grand
++expanded-editor-word-goals = Objectifs de mots
++expanded-editor-goal-none = Aucun objectif de mots
++expanded-editor-goal = Objectif : { $number } mots
++expanded-editor-goal-reached = Objectif atteint
++expanded-editor-recent = Messages récents
++expanded-editor-recent-empty = Aucun message ici pour le moment
++expanded-editor-quote-message = Citer ce message
++expanded-editor-calm = Mode calme
++expanded-editor-leave-calm = Quitter le mode calme
++expanded-editor-calm-hint = Échap quitte le mode calme
++expanded-editor-reading-time = { $minutes } min de lecture
++expanded-editor-draft-saved = Brouillon enregistré
++expanded-editor-hint = { $keys } pour envoyer · Échap pour fermer
++expanded-editor-hint-sending = Échap arrête l’envoi avant le message suivant
++expanded-editor-send = Envoyer
++expanded-editor-sending = Envoi…
++expanded-editor-sending-part = Envoi de { $number } sur { $total }…
++expanded-editor-next-in = Prochain message dans { $time }
++expanded-editor-failed-none = Rien n’a été envoyé. Votre texte est toujours là.
++expanded-editor-failed-partial = { $sent } messages sur { $total } ont été envoyés. Le reste de votre texte est toujours là.
++expanded-editor-failed-uncertain = Le message { $number } est peut-être déjà dans la conversation. Vérifiez avant de le renvoyer.
++expanded-editor-retry = Réessayer
++expanded-editor-dismiss = Ignorer
++expanded-editor-close = Fermer
++expanded-editor-preview-empty = Rien à afficher pour le moment
++expanded-editor-part = { $number } sur { $total }
++expanded-editor-cut-line = coupé entre deux lignes
++expanded-editor-cut-sentence = coupé au milieu d’un paragraphe
++expanded-editor-cut-word = coupé au milieu d’une phrase
++expanded-editor-cut-grapheme = coupé au milieu d’un mot
++expanded-editor-cut-fence = coupé dans un bloc de code
++expanded-editor-heading = Titre
++expanded-editor-subtext = Petit texte
++expanded-editor-quote = Citation
++expanded-editor-list = Liste
++expanded-editor-dash = Tiret cadratin
++expanded-editor-words = { $count ->
++    [one] { $count } mot
++   *[other] { $count } mots
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } message
++   *[other] { $count } messages
++}
++expanded-editor-send-messages = { $count ->
++    [one] Envoyer { $count } message
++   *[other] Envoyer { $count } messages
++}
+diff --git a/crates/ui/locales/it/main.ftl b/crates/ui/locales/it/main.ftl
+index 929db902..4e7eba5f 100644
+--- a/crates/ui/locales/it/main.ftl
++++ b/crates/ui/locales/it/main.ftl
+@@ -7261,3 +7261,65 @@ inbox-mention-count =
+     }
+ inbox-unreads = Non letti
+ inbox-mark-visible-read = Segna i visibili come letti
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Editor esteso
++expanded-editor-write = Scrivi
++expanded-editor-preview = Anteprima
++expanded-editor-typeface = Carattere
++expanded-editor-typeface-and-size = Carattere e dimensione
++expanded-editor-face-interface = Interfaccia
++expanded-editor-face-serif = Con grazie
++expanded-editor-face-writer = Scrittore
++expanded-editor-face-mono = Monospaziato
++expanded-editor-size = Dimensione
++expanded-editor-smaller = Testo più piccolo
++expanded-editor-larger = Testo più grande
++expanded-editor-word-goals = Obiettivi di parole
++expanded-editor-goal-none = Nessun obiettivo di parole
++expanded-editor-goal = Obiettivo: { $number } parole
++expanded-editor-goal-reached = Obiettivo raggiunto
++expanded-editor-recent = Messaggi recenti
++expanded-editor-recent-empty = Ancora nessun messaggio qui
++expanded-editor-quote-message = Cita questo messaggio
++expanded-editor-calm = Modalità calma
++expanded-editor-leave-calm = Esci dalla modalità calma
++expanded-editor-calm-hint = Esc esce dalla modalità calma
++expanded-editor-reading-time = { $minutes } min di lettura
++expanded-editor-draft-saved = Bozza salvata
++expanded-editor-hint = { $keys } per inviare · Esc per chiudere
++expanded-editor-hint-sending = Esc si ferma prima del messaggio successivo
++expanded-editor-send = Invia
++expanded-editor-sending = Invio in corso…
++expanded-editor-sending-part = Invio di { $number } su { $total }…
++expanded-editor-next-in = Prossimo messaggio tra { $time }
++expanded-editor-failed-none = Non è stato inviato nulla. Il testo è ancora qui.
++expanded-editor-failed-partial = Inviati { $sent } messaggi su { $total }. Il resto del testo è ancora qui.
++expanded-editor-failed-uncertain = Il messaggio { $number } potrebbe essere già nella conversazione. Controlla prima di inviarlo di nuovo.
++expanded-editor-retry = Riprova
++expanded-editor-dismiss = Ignora
++expanded-editor-close = Chiudi
++expanded-editor-preview-empty = Ancora niente da mostrare
++expanded-editor-part = { $number } di { $total }
++expanded-editor-cut-line = diviso tra due righe
++expanded-editor-cut-sentence = diviso a metà paragrafo
++expanded-editor-cut-word = diviso a metà frase
++expanded-editor-cut-grapheme = diviso a metà parola
++expanded-editor-cut-fence = diviso dentro un blocco di codice
++expanded-editor-heading = Titolo
++expanded-editor-subtext = Testo piccolo
++expanded-editor-quote = Citazione
++expanded-editor-list = Elenco
++expanded-editor-dash = Lineetta
++expanded-editor-words = { $count ->
++    [one] { $count } parola
++   *[other] { $count } parole
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } messaggio
++   *[other] { $count } messaggi
++}
++expanded-editor-send-messages = { $count ->
++    [one] Invia { $count } messaggio
++   *[other] Invia { $count } messaggi
++}
+diff --git a/crates/ui/locales/ja/main.ftl b/crates/ui/locales/ja/main.ftl
+index 6b5280dd..ab8ff4e6 100644
+--- a/crates/ui/locales/ja/main.ftl
++++ b/crates/ui/locales/ja/main.ftl
+@@ -7153,3 +7153,62 @@ inbox-mentions = メンション
+ inbox-mention-count = メンション { $count } 件
+ inbox-unreads = 未読
+ inbox-mark-visible-read = 表示中の項目を既読にする
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = 拡張エディター
++expanded-editor-write = 書く
++expanded-editor-preview = プレビュー
++expanded-editor-typeface = 書体
++expanded-editor-typeface-and-size = 書体とサイズ
++expanded-editor-face-interface = インターフェース
++expanded-editor-face-serif = セリフ
++expanded-editor-face-writer = ライター
++expanded-editor-face-mono = 等幅
++expanded-editor-size = サイズ
++expanded-editor-smaller = 文字を小さく
++expanded-editor-larger = 文字を大きく
++expanded-editor-word-goals = 語数の目標
++expanded-editor-goal-none = 語数の目標なし
++expanded-editor-goal = 目標：{ $number }語
++expanded-editor-goal-reached = 目標達成
++expanded-editor-recent = 最近のメッセージ
++expanded-editor-recent-empty = ここにはまだメッセージがありません
++expanded-editor-quote-message = このメッセージを引用
++expanded-editor-calm = 集中モード
++expanded-editor-leave-calm = 集中モードを終了
++expanded-editor-calm-hint = Escで集中モードを終了
++expanded-editor-reading-time = 読了約{ $minutes }分
++expanded-editor-draft-saved = 下書きを保存しました
++expanded-editor-hint = { $keys }で送信 · Escで閉じる
++expanded-editor-hint-sending = Escで次のメッセージの前に停止
++expanded-editor-send = 送信
++expanded-editor-sending = 送信中…
++expanded-editor-sending-part = { $total }件中{ $number }件目を送信中…
++expanded-editor-next-in = 次のメッセージまで{ $time }
++expanded-editor-failed-none = 何も送信されていません。文章はここに残っています。
++expanded-editor-failed-partial = { $total }件中{ $sent }件を送信しました。残りの文章はここに残っています。
++expanded-editor-failed-uncertain = メッセージ{ $number }はすでに会話に届いている可能性があります。再送信する前に確認してください。
++expanded-editor-retry = 再試行
++expanded-editor-dismiss = 閉じる
++expanded-editor-close = エディターを閉じる
++expanded-editor-preview-empty = プレビューする内容がまだありません
++expanded-editor-part = { $number }/{ $total }
++expanded-editor-cut-line = 行の間で分割
++expanded-editor-cut-sentence = 段落の途中で分割
++expanded-editor-cut-word = 文の途中で分割
++expanded-editor-cut-grapheme = 単語の途中で分割
++expanded-editor-cut-fence = コードブロック内で分割
++expanded-editor-heading = 見出し
++expanded-editor-subtext = 小さい文字
++expanded-editor-quote = 引用
++expanded-editor-list = リスト
++expanded-editor-dash = ダッシュ
++expanded-editor-words = { $count ->
++   *[other] { $count }語
++}
++expanded-editor-messages = { $count ->
++   *[other] { $count }件のメッセージ
++}
++expanded-editor-send-messages = { $count ->
++   *[other] { $count }件のメッセージを送信
++}
+diff --git a/crates/ui/locales/ko/main.ftl b/crates/ui/locales/ko/main.ftl
+index 9ee4cc88..23d8d449 100644
+--- a/crates/ui/locales/ko/main.ftl
++++ b/crates/ui/locales/ko/main.ftl
+@@ -7193,3 +7193,62 @@ inbox-mentions = 멘션
+ inbox-mention-count = 멘션 { $count }개
+ inbox-unreads = 읽지 않음
+ inbox-mark-visible-read = 보이는 항목을 읽음으로 표시
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = 확장 편집기
++expanded-editor-write = 쓰기
++expanded-editor-preview = 미리보기
++expanded-editor-typeface = 글꼴
++expanded-editor-typeface-and-size = 글꼴 및 크기
++expanded-editor-face-interface = 인터페이스
++expanded-editor-face-serif = 세리프
++expanded-editor-face-writer = 작가용
++expanded-editor-face-mono = 고정폭
++expanded-editor-size = 크기
++expanded-editor-smaller = 글자 작게
++expanded-editor-larger = 글자 크게
++expanded-editor-word-goals = 단어 수 목표
++expanded-editor-goal-none = 단어 수 목표 없음
++expanded-editor-goal = 목표: { $number }단어
++expanded-editor-goal-reached = 목표 달성
++expanded-editor-recent = 최근 메시지
++expanded-editor-recent-empty = 아직 메시지가 없습니다
++expanded-editor-quote-message = 이 메시지 인용
++expanded-editor-calm = 차분한 모드
++expanded-editor-leave-calm = 차분한 모드 나가기
++expanded-editor-calm-hint = Esc를 누르면 차분한 모드를 나갑니다
++expanded-editor-reading-time = 읽는 데 약 { $minutes }분
++expanded-editor-draft-saved = 초안 저장됨
++expanded-editor-hint = { $keys }로 보내기 · Esc로 닫기
++expanded-editor-hint-sending = Esc를 누르면 다음 메시지 전에 멈춥니다
++expanded-editor-send = 보내기
++expanded-editor-sending = 보내는 중…
++expanded-editor-sending-part = { $total }개 중 { $number }번째 보내는 중…
++expanded-editor-next-in = 다음 메시지까지 { $time }
++expanded-editor-failed-none = 아무것도 전송되지 않았습니다. 글은 그대로 있습니다.
++expanded-editor-failed-partial = 메시지 { $total }개 중 { $sent }개를 보냈습니다. 나머지 글은 그대로 있습니다.
++expanded-editor-failed-uncertain = 메시지 { $number }은(는) 이미 대화에 있을 수 있습니다. 다시 보내기 전에 확인하세요.
++expanded-editor-retry = 다시 시도
++expanded-editor-dismiss = 무시
++expanded-editor-close = 닫기
++expanded-editor-preview-empty = 아직 미리 볼 내용이 없습니다
++expanded-editor-part = { $number }/{ $total }
++expanded-editor-cut-line = 줄 사이에서 나뉨
++expanded-editor-cut-sentence = 문단 중간에서 나뉨
++expanded-editor-cut-word = 문장 중간에서 나뉨
++expanded-editor-cut-grapheme = 단어 중간에서 나뉨
++expanded-editor-cut-fence = 코드 블록 안에서 나뉨
++expanded-editor-heading = 제목
++expanded-editor-subtext = 작은 글자
++expanded-editor-quote = 인용
++expanded-editor-list = 목록
++expanded-editor-dash = 줄표
++expanded-editor-words = { $count ->
++   *[other] 단어 { $count }개
++}
++expanded-editor-messages = { $count ->
++   *[other] 메시지 { $count }개
++}
++expanded-editor-send-messages = { $count ->
++   *[other] 메시지 { $count }개 보내기
++}
+diff --git a/crates/ui/locales/pl/main.ftl b/crates/ui/locales/pl/main.ftl
+index ae733b51..2ee33a73 100644
+--- a/crates/ui/locales/pl/main.ftl
++++ b/crates/ui/locales/pl/main.ftl
+@@ -7346,3 +7346,68 @@ inbox-mention-count =
+     }
+ inbox-unreads = Nieprzeczytane
+ inbox-mark-visible-read = Oznacz widoczne jako przeczytane
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Rozszerzony edytor
++expanded-editor-write = Pisanie
++expanded-editor-preview = Podgląd
++expanded-editor-typeface = Krój pisma
++expanded-editor-typeface-and-size = Krój i rozmiar pisma
++expanded-editor-face-interface = Interfejs
++expanded-editor-face-serif = Szeryfowy
++expanded-editor-face-writer = Pisarski
++expanded-editor-face-mono = Stała szerokość
++expanded-editor-size = Rozmiar
++expanded-editor-smaller = Mniejszy tekst
++expanded-editor-larger = Większy tekst
++expanded-editor-word-goals = Cele liczby słów
++expanded-editor-goal-none = Bez celu
++expanded-editor-goal = Cel: { $number } słów
++expanded-editor-goal-reached = Cel osiągnięty
++expanded-editor-recent = Ostatnie wiadomości
++expanded-editor-recent-empty = Nie ma tu jeszcze wiadomości
++expanded-editor-quote-message = Cytuj tę wiadomość
++expanded-editor-calm = Tryb spokojny
++expanded-editor-leave-calm = Wyjdź z trybu spokojnego
++expanded-editor-calm-hint = Esc wyłącza tryb spokojny
++expanded-editor-reading-time = { $minutes } min czytania
++expanded-editor-draft-saved = Wersja robocza zapisana
++expanded-editor-hint = { $keys } wysyła · Esc zamyka
++expanded-editor-hint-sending = Esc zatrzymuje przed następną wiadomością
++expanded-editor-send = Wyślij
++expanded-editor-sending = Wysyłanie…
++expanded-editor-sending-part = Wysyłanie { $number } z { $total }…
++expanded-editor-next-in = Następna wiadomość za { $time }
++expanded-editor-failed-none = Nic nie wysłano. Tekst nadal tu jest.
++expanded-editor-failed-partial = Wysłano wiadomości: { $sent } z { $total }. Reszta tekstu nadal tu jest.
++expanded-editor-failed-uncertain = Wiadomość { $number } może już być w rozmowie. Sprawdź to, zanim wyślesz ją ponownie.
++expanded-editor-retry = Spróbuj ponownie
++expanded-editor-dismiss = Odrzuć
++expanded-editor-close = Zamknij
++expanded-editor-preview-empty = Nie ma jeszcze czego pokazać
++expanded-editor-part = { $number } z { $total }
++expanded-editor-cut-line = podział między wierszami
++expanded-editor-cut-sentence = podział w środku akapitu
++expanded-editor-cut-word = podział w środku zdania
++expanded-editor-cut-grapheme = podział w środku słowa
++expanded-editor-cut-fence = podział wewnątrz bloku kodu
++expanded-editor-heading = Nagłówek
++expanded-editor-subtext = Mały tekst
++expanded-editor-quote = Cytat
++expanded-editor-list = Lista
++expanded-editor-dash = Pauza
++expanded-editor-words = { $count ->
++    [one] { $count } słowo
++    [few] { $count } słowa
++   *[many] { $count } słów
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } wiadomość
++    [few] { $count } wiadomości
++   *[many] { $count } wiadomości
++}
++expanded-editor-send-messages = { $count ->
++    [one] Wyślij { $count } wiadomość
++    [few] Wyślij { $count } wiadomości
++   *[many] Wyślij { $count } wiadomości
++}
+diff --git a/crates/ui/locales/pt-BR/main.ftl b/crates/ui/locales/pt-BR/main.ftl
+index 19025e49..d912b9ef 100644
+--- a/crates/ui/locales/pt-BR/main.ftl
++++ b/crates/ui/locales/pt-BR/main.ftl
+@@ -7265,3 +7265,65 @@ inbox-mention-count =
+     }
+ inbox-unreads = Não lidas
+ inbox-mark-visible-read = Marcar visíveis como lidas
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Editor expandido
++expanded-editor-write = Escrever
++expanded-editor-preview = Prévia
++expanded-editor-typeface = Fonte
++expanded-editor-typeface-and-size = Fonte e tamanho
++expanded-editor-face-interface = Interface
++expanded-editor-face-serif = Serifada
++expanded-editor-face-writer = Escritor
++expanded-editor-face-mono = Monoespaçada
++expanded-editor-size = Tamanho
++expanded-editor-smaller = Texto menor
++expanded-editor-larger = Texto maior
++expanded-editor-word-goals = Metas de palavras
++expanded-editor-goal-none = Sem meta de palavras
++expanded-editor-goal = Meta: { $number } palavras
++expanded-editor-goal-reached = Meta atingida
++expanded-editor-recent = Mensagens recentes
++expanded-editor-recent-empty = Ainda não há mensagens aqui
++expanded-editor-quote-message = Citar esta mensagem
++expanded-editor-calm = Modo calmo
++expanded-editor-leave-calm = Sair do modo calmo
++expanded-editor-calm-hint = Esc sai do modo calmo
++expanded-editor-reading-time = { $minutes } min de leitura
++expanded-editor-draft-saved = Rascunho salvo
++expanded-editor-hint = { $keys } para enviar · Esc para fechar
++expanded-editor-hint-sending = Esc para antes da próxima mensagem
++expanded-editor-send = Enviar
++expanded-editor-sending = Enviando…
++expanded-editor-sending-part = Enviando { $number } de { $total }…
++expanded-editor-next-in = Próxima mensagem em { $time }
++expanded-editor-failed-none = Nada foi enviado. Seu texto continua aqui.
++expanded-editor-failed-partial = { $sent } de { $total } mensagens foram enviadas. O resto do texto continua aqui.
++expanded-editor-failed-uncertain = A mensagem { $number } talvez já esteja na conversa. Confira antes de enviar de novo.
++expanded-editor-retry = Tentar de novo
++expanded-editor-dismiss = Dispensar
++expanded-editor-close = Fechar
++expanded-editor-preview-empty = Ainda não há nada para mostrar
++expanded-editor-part = { $number } de { $total }
++expanded-editor-cut-line = dividido entre linhas
++expanded-editor-cut-sentence = dividido no meio do parágrafo
++expanded-editor-cut-word = dividido no meio da frase
++expanded-editor-cut-grapheme = dividido no meio da palavra
++expanded-editor-cut-fence = dividido dentro de um bloco de código
++expanded-editor-heading = Título
++expanded-editor-subtext = Texto pequeno
++expanded-editor-quote = Citação
++expanded-editor-list = Lista
++expanded-editor-dash = Travessão
++expanded-editor-words = { $count ->
++    [one] { $count } palavra
++   *[other] { $count } palavras
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } mensagem
++   *[other] { $count } mensagens
++}
++expanded-editor-send-messages = { $count ->
++    [one] Enviar { $count } mensagem
++   *[other] Enviar { $count } mensagens
++}
+diff --git a/crates/ui/locales/ru/main.ftl b/crates/ui/locales/ru/main.ftl
+index 8d31dbcb..82434a5f 100644
+--- a/crates/ui/locales/ru/main.ftl
++++ b/crates/ui/locales/ru/main.ftl
+@@ -7349,3 +7349,68 @@ inbox-mention-count =
+     }
+ inbox-unreads = Непрочитанные
+ inbox-mark-visible-read = Отметить видимые как прочитанные
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Расширенный редактор
++expanded-editor-write = Текст
++expanded-editor-preview = Просмотр
++expanded-editor-typeface = Шрифт
++expanded-editor-typeface-and-size = Шрифт и размер
++expanded-editor-face-interface = Интерфейс
++expanded-editor-face-serif = С засечками
++expanded-editor-face-writer = Писательский
++expanded-editor-face-mono = Моноширинный
++expanded-editor-size = Размер
++expanded-editor-smaller = Уменьшить текст
++expanded-editor-larger = Увеличить текст
++expanded-editor-word-goals = Цели по словам
++expanded-editor-goal-none = Без цели
++expanded-editor-goal = Цель: { $number } слов
++expanded-editor-goal-reached = Цель достигнута
++expanded-editor-recent = Недавние сообщения
++expanded-editor-recent-empty = Здесь пока нет сообщений
++expanded-editor-quote-message = Цитировать это сообщение
++expanded-editor-calm = Спокойный режим
++expanded-editor-leave-calm = Выйти из спокойного режима
++expanded-editor-calm-hint = Esc — выход из спокойного режима
++expanded-editor-reading-time = { $minutes } мин чтения
++expanded-editor-draft-saved = Черновик сохранён
++expanded-editor-hint = { $keys } — отправить · Esc — закрыть
++expanded-editor-hint-sending = Esc остановит отправку перед следующим сообщением
++expanded-editor-send = Отправить
++expanded-editor-sending = Отправка…
++expanded-editor-sending-part = Отправка { $number } из { $total }…
++expanded-editor-next-in = Следующее сообщение через { $time }
++expanded-editor-failed-none = Ничего не отправлено. Текст остался здесь.
++expanded-editor-failed-partial = Отправлено сообщений: { $sent } из { $total }. Остальной текст остался здесь.
++expanded-editor-failed-uncertain = Сообщение { $number }, возможно, уже есть в беседе. Проверьте, прежде чем отправлять его снова.
++expanded-editor-retry = Повторить
++expanded-editor-dismiss = Скрыть
++expanded-editor-close = Закрыть
++expanded-editor-preview-empty = Пока нечего показывать
++expanded-editor-part = { $number } из { $total }
++expanded-editor-cut-line = разрыв между строками
++expanded-editor-cut-sentence = разрыв посреди абзаца
++expanded-editor-cut-word = разрыв посреди предложения
++expanded-editor-cut-grapheme = разрыв посреди слова
++expanded-editor-cut-fence = разрыв внутри блока кода
++expanded-editor-heading = Заголовок
++expanded-editor-subtext = Мелкий текст
++expanded-editor-quote = Цитата
++expanded-editor-list = Список
++expanded-editor-dash = Тире
++expanded-editor-words = { $count ->
++    [one] { $count } слово
++    [few] { $count } слова
++   *[many] { $count } слов
++}
++expanded-editor-messages = { $count ->
++    [one] { $count } сообщение
++    [few] { $count } сообщения
++   *[many] { $count } сообщений
++}
++expanded-editor-send-messages = { $count ->
++    [one] Отправить { $count } сообщение
++    [few] Отправить { $count } сообщения
++   *[many] Отправить { $count } сообщений
++}
+diff --git a/crates/ui/locales/tr/main.ftl b/crates/ui/locales/tr/main.ftl
+index e306d0d1..16a6dc1c 100644
+--- a/crates/ui/locales/tr/main.ftl
++++ b/crates/ui/locales/tr/main.ftl
+@@ -7171,3 +7171,62 @@ inbox-mentions = Bahsedilmeler
+ inbox-mention-count = { $count } bahsedilme
+ inbox-unreads = Okunmamışlar
+ inbox-mark-visible-read = Görünenleri okundu olarak işaretle
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Genişletilmiş Düzenleyici
++expanded-editor-write = Yaz
++expanded-editor-preview = Önizleme
++expanded-editor-typeface = Yazı tipi
++expanded-editor-typeface-and-size = Yazı tipi ve boyut
++expanded-editor-face-interface = Arayüz
++expanded-editor-face-serif = Serifli
++expanded-editor-face-writer = Yazar
++expanded-editor-face-mono = Eş aralıklı
++expanded-editor-size = Boyut
++expanded-editor-smaller = Daha küçük metin
++expanded-editor-larger = Daha büyük metin
++expanded-editor-word-goals = Kelime hedefleri
++expanded-editor-goal-none = Kelime hedefi yok
++expanded-editor-goal = Hedef: { $number } kelime
++expanded-editor-goal-reached = Hedefe ulaşıldı
++expanded-editor-recent = Son mesajlar
++expanded-editor-recent-empty = Burada henüz mesaj yok
++expanded-editor-quote-message = Bu mesajı alıntıla
++expanded-editor-calm = Sakin mod
++expanded-editor-leave-calm = Sakin moddan çık
++expanded-editor-calm-hint = Esc sakin moddan çıkar
++expanded-editor-reading-time = { $minutes } dk okuma
++expanded-editor-draft-saved = Taslak kaydedildi
++expanded-editor-hint = Göndermek için { $keys } · Kapatmak için Esc
++expanded-editor-hint-sending = Esc bir sonraki mesajdan önce durdurur
++expanded-editor-send = Gönder
++expanded-editor-sending = Gönderiliyor…
++expanded-editor-sending-part = { $number }/{ $total } gönderiliyor…
++expanded-editor-next-in = Sonraki mesaj: { $time }
++expanded-editor-failed-none = Hiçbir şey gönderilmedi. Metnin hâlâ burada.
++expanded-editor-failed-partial = { $total } mesajdan { $sent } tanesi gönderildi. Metnin geri kalanı hâlâ burada.
++expanded-editor-failed-uncertain = { $number }. mesaj zaten sohbette olabilir. Yeniden göndermeden önce kontrol et.
++expanded-editor-retry = Yeniden dene
++expanded-editor-dismiss = Kapat
++expanded-editor-close = Düzenleyiciyi kapat
++expanded-editor-preview-empty = Henüz önizlenecek bir şey yok
++expanded-editor-part = { $number }/{ $total }
++expanded-editor-cut-line = satırlar arasında bölündü
++expanded-editor-cut-sentence = paragraf ortasında bölündü
++expanded-editor-cut-word = cümle ortasında bölündü
++expanded-editor-cut-grapheme = kelime ortasında bölündü
++expanded-editor-cut-fence = kod bloğu içinde bölündü
++expanded-editor-heading = Başlık
++expanded-editor-subtext = Küçük metin
++expanded-editor-quote = Alıntı
++expanded-editor-list = Liste
++expanded-editor-dash = Uzun tire
++expanded-editor-words = { $count ->
++   *[other] { $count } kelime
++}
++expanded-editor-messages = { $count ->
++   *[other] { $count } mesaj
++}
++expanded-editor-send-messages = { $count ->
++   *[other] { $count } mesaj gönder
++}
+diff --git a/crates/ui/locales/vi/main.ftl b/crates/ui/locales/vi/main.ftl
+index 315b3697..0c9e5b11 100644
+--- a/crates/ui/locales/vi/main.ftl
++++ b/crates/ui/locales/vi/main.ftl
+@@ -7229,3 +7229,62 @@ inbox-mentions = Lượt nhắc đến
+ inbox-mention-count = { $count } lượt nhắc đến
+ inbox-unreads = Chưa đọc
+ inbox-mark-visible-read = Đánh dấu mục hiển thị là đã đọc
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = Trình soạn thảo mở rộng
++expanded-editor-write = Viết
++expanded-editor-preview = Xem trước
++expanded-editor-typeface = Kiểu chữ
++expanded-editor-typeface-and-size = Kiểu chữ và cỡ chữ
++expanded-editor-face-interface = Giao diện
++expanded-editor-face-serif = Có chân
++expanded-editor-face-writer = Nhà văn
++expanded-editor-face-mono = Đơn cách
++expanded-editor-size = Cỡ chữ
++expanded-editor-smaller = Chữ nhỏ hơn
++expanded-editor-larger = Chữ lớn hơn
++expanded-editor-word-goals = Mục tiêu số từ
++expanded-editor-goal-none = Không đặt mục tiêu
++expanded-editor-goal = Mục tiêu: { $number } từ
++expanded-editor-goal-reached = Đã đạt mục tiêu
++expanded-editor-recent = Tin nhắn gần đây
++expanded-editor-recent-empty = Chưa có tin nhắn nào ở đây
++expanded-editor-quote-message = Trích dẫn tin nhắn này
++expanded-editor-calm = Chế độ yên tĩnh
++expanded-editor-leave-calm = Thoát chế độ yên tĩnh
++expanded-editor-calm-hint = Nhấn Esc để thoát chế độ yên tĩnh
++expanded-editor-reading-time = { $minutes } phút đọc
++expanded-editor-draft-saved = Đã lưu bản nháp
++expanded-editor-hint = { $keys } để gửi · Esc để đóng
++expanded-editor-hint-sending = Esc dừng trước tin nhắn tiếp theo
++expanded-editor-send = Gửi
++expanded-editor-sending = Đang gửi…
++expanded-editor-sending-part = Đang gửi { $number }/{ $total }…
++expanded-editor-next-in = Tin nhắn tiếp theo sau { $time }
++expanded-editor-failed-none = Chưa gửi được gì. Văn bản của bạn vẫn còn đây.
++expanded-editor-failed-partial = Đã gửi { $sent }/{ $total } tin nhắn. Phần còn lại của văn bản vẫn còn đây.
++expanded-editor-failed-uncertain = Tin nhắn { $number } có thể đã có trong cuộc trò chuyện. Hãy kiểm tra trước khi gửi lại.
++expanded-editor-retry = Thử lại
++expanded-editor-dismiss = Bỏ qua
++expanded-editor-close = Đóng
++expanded-editor-preview-empty = Chưa có gì để xem trước
++expanded-editor-part = { $number }/{ $total }
++expanded-editor-cut-line = tách giữa các dòng
++expanded-editor-cut-sentence = tách giữa đoạn văn
++expanded-editor-cut-word = tách giữa câu
++expanded-editor-cut-grapheme = tách giữa từ
++expanded-editor-cut-fence = tách bên trong khối mã
++expanded-editor-heading = Tiêu đề
++expanded-editor-subtext = Chữ nhỏ
++expanded-editor-quote = Trích dẫn
++expanded-editor-list = Danh sách
++expanded-editor-dash = Gạch ngang dài
++expanded-editor-words = { $count ->
++   *[other] { $count } từ
++}
++expanded-editor-messages = { $count ->
++   *[other] { $count } tin nhắn
++}
++expanded-editor-send-messages = { $count ->
++   *[other] Gửi { $count } tin nhắn
++}
+diff --git a/crates/ui/locales/zh-CN/main.ftl b/crates/ui/locales/zh-CN/main.ftl
+index add97a13..8328446d 100644
+--- a/crates/ui/locales/zh-CN/main.ftl
++++ b/crates/ui/locales/zh-CN/main.ftl
+@@ -7181,3 +7181,62 @@ inbox-mentions = 提及
+ inbox-mention-count = { $count } 次提及
+ inbox-unreads = 未读
+ inbox-mark-visible-read = 将可见项目标为已读
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = 展开编辑器
++expanded-editor-write = 撰写
++expanded-editor-preview = 预览
++expanded-editor-typeface = 字体
++expanded-editor-typeface-and-size = 字体和字号
++expanded-editor-face-interface = 界面字体
++expanded-editor-face-serif = 衬线
++expanded-editor-face-writer = 写作字体
++expanded-editor-face-mono = 等宽
++expanded-editor-size = 字号
++expanded-editor-smaller = 缩小文字
++expanded-editor-larger = 放大文字
++expanded-editor-word-goals = 字数目标
++expanded-editor-goal-none = 无字数目标
++expanded-editor-goal = 目标：{ $number } 词
++expanded-editor-goal-reached = 已达成目标
++expanded-editor-recent = 最近的消息
++expanded-editor-recent-empty = 这里还没有消息
++expanded-editor-quote-message = 引用此消息
++expanded-editor-calm = 专注模式
++expanded-editor-leave-calm = 退出专注模式
++expanded-editor-calm-hint = 按 Esc 退出专注模式
++expanded-editor-reading-time = 阅读约 { $minutes } 分钟
++expanded-editor-draft-saved = 草稿已保存
++expanded-editor-hint = { $keys } 发送 · Esc 关闭
++expanded-editor-hint-sending = 按 Esc 在下一条消息前停止
++expanded-editor-send = 发送
++expanded-editor-sending = 正在发送…
++expanded-editor-sending-part = 正在发送第 { $number } 条，共 { $total } 条…
++expanded-editor-next-in = { $time } 后发送下一条
++expanded-editor-failed-none = 没有发送任何内容。你的文字仍在这里。
++expanded-editor-failed-partial = 已发送 { $sent } 条，共 { $total } 条。其余文字仍在这里。
++expanded-editor-failed-uncertain = 第 { $number } 条消息可能已在对话中。再次发送前请先确认。
++expanded-editor-retry = 重试
++expanded-editor-dismiss = 忽略
++expanded-editor-close = 关闭
++expanded-editor-preview-empty = 暂无可预览的内容
++expanded-editor-part = { $number }/{ $total }
++expanded-editor-cut-line = 在行间拆分
++expanded-editor-cut-sentence = 在段落中间拆分
++expanded-editor-cut-word = 在句子中间拆分
++expanded-editor-cut-grapheme = 在单词中间拆分
++expanded-editor-cut-fence = 在代码块内拆分
++expanded-editor-heading = 标题
++expanded-editor-subtext = 小字
++expanded-editor-quote = 引用
++expanded-editor-list = 列表
++expanded-editor-dash = 破折号
++expanded-editor-words = { $count ->
++   *[other] { $count } 词
++}
++expanded-editor-messages = { $count ->
++   *[other] { $count } 条消息
++}
++expanded-editor-send-messages = { $count ->
++   *[other] 发送 { $count } 条消息
++}
+diff --git a/crates/ui/locales/zh-TW/main.ftl b/crates/ui/locales/zh-TW/main.ftl
+index c38403fc..f10a9971 100644
+--- a/crates/ui/locales/zh-TW/main.ftl
++++ b/crates/ui/locales/zh-TW/main.ftl
+@@ -7181,3 +7181,62 @@ inbox-mentions = 提及
+ inbox-mention-count = { $count } 次提及
+ inbox-unreads = 未讀
+ inbox-mark-visible-read = 將可見項目標為已讀
++
++# The expanded editor: a page for long messages. $number, $total and $sent arrive with digit groups.
++expanded-editor-title = 展開編輯器
++expanded-editor-write = 撰寫
++expanded-editor-preview = 預覽
++expanded-editor-typeface = 字型
++expanded-editor-typeface-and-size = 字型與大小
++expanded-editor-face-interface = 介面字型
++expanded-editor-face-serif = 襯線
++expanded-editor-face-writer = 寫作字型
++expanded-editor-face-mono = 等寬
++expanded-editor-size = 大小
++expanded-editor-smaller = 縮小文字
++expanded-editor-larger = 放大文字
++expanded-editor-word-goals = 字數目標
++expanded-editor-goal-none = 無字數目標
++expanded-editor-goal = 目標：{ $number } 詞
++expanded-editor-goal-reached = 已達成目標
++expanded-editor-recent = 最近的訊息
++expanded-editor-recent-empty = 這裡還沒有訊息
++expanded-editor-quote-message = 引用此訊息
++expanded-editor-calm = 專注模式
++expanded-editor-leave-calm = 離開專注模式
++expanded-editor-calm-hint = 按 Esc 離開專注模式
++expanded-editor-reading-time = 閱讀約 { $minutes } 分鐘
++expanded-editor-draft-saved = 草稿已儲存
++expanded-editor-hint = { $keys } 傳送 · Esc 關閉
++expanded-editor-hint-sending = 按 Esc 在下一則訊息前停止
++expanded-editor-send = 傳送
++expanded-editor-sending = 正在傳送…
++expanded-editor-sending-part = 正在傳送第 { $number } 則，共 { $total } 則…
++expanded-editor-next-in = { $time } 後傳送下一則
++expanded-editor-failed-none = 沒有傳送任何內容。你的文字仍在這裡。
++expanded-editor-failed-partial = 已傳送 { $sent } 則，共 { $total } 則。其餘文字仍在這裡。
++expanded-editor-failed-uncertain = 第 { $number } 則訊息可能已在對話中。再次傳送前請先確認。
++expanded-editor-retry = 重試
++expanded-editor-dismiss = 忽略
++expanded-editor-close = 關閉
++expanded-editor-preview-empty = 尚無可預覽的內容
++expanded-editor-part = { $number }/{ $total }
++expanded-editor-cut-line = 在行間拆分
++expanded-editor-cut-sentence = 在段落中間拆分
++expanded-editor-cut-word = 在句子中間拆分
++expanded-editor-cut-grapheme = 在單字中間拆分
++expanded-editor-cut-fence = 在程式碼區塊內拆分
++expanded-editor-heading = 標題
++expanded-editor-subtext = 小字
++expanded-editor-quote = 引用
++expanded-editor-list = 清單
++expanded-editor-dash = 破折號
++expanded-editor-words = { $count ->
++   *[other] { $count } 詞
++}
++expanded-editor-messages = { $count ->
++   *[other] { $count } 則訊息
++}
++expanded-editor-send-messages = { $count ->
++   *[other] 傳送 { $count } 則訊息
++}
+diff --git a/crates/ui/src/composer_text.rs b/crates/ui/src/composer_text.rs
+index 2f60fe3c..fb3d83e9 100644
+--- a/crates/ui/src/composer_text.rs
++++ b/crates/ui/src/composer_text.rs
+@@ -134,6 +134,8 @@ struct Inline {
+ 
+ #[derive(Default)]
+ pub(crate) struct Layout {
++	/// Row height; the font's own when `None`.
++	pub leading: Option<f32>,
+ 	inlines: Vec<Inline>,
+ 	cache: Option<(u64, Arc<egui::Galley>)>,
+ 	demo: bool,
+@@ -216,6 +218,21 @@ pub(crate) fn paragraph_rtl(text: &str, index: usize) -> bool {
+ 	paragraph_at(&bidi, byte).is_some_and(|paragraph| paragraph.level.is_rtl())
+ }
+ 
++/// Right-to-left text is drawn in visual order, so arrows follow its reading direction.
++pub(crate) fn swap_arrows(ctx: &egui::Context) {
++	ctx.input_mut(|input| {
++		for event in &mut input.events {
++			if let egui::Event::Key { key, .. } = event {
++				*key = match *key {
++					egui::Key::ArrowLeft => egui::Key::ArrowRight,
++					egui::Key::ArrowRight => egui::Key::ArrowLeft,
++					other => other,
++				};
++			}
++		}
++	});
++}
++
+ impl Layout {
+ 	#[cfg(any(test, debug_assertions))]
+ 	#[allow(clippy::too_many_arguments)]
+@@ -272,6 +289,7 @@ impl Layout {
+ 			.hash(&mut key);
+ 		ui.ctx().pixels_per_point().to_bits().hash(&mut key);
+ 		egui::TextStyle::Body.resolve(ui.style()).hash(&mut key);
++		self.leading.map(f32::to_bits).hash(&mut key);
+ 		let colors = crate::design::palette(ui);
+ 		colors.text.hash(&mut key);
+ 		colors.accent.hash(&mut key);
+@@ -317,7 +335,15 @@ impl Layout {
+ 		self.inlines.clear();
+ 		let font = egui::TextStyle::Body.resolve(ui.style());
+ 		let colors = crate::design::palette(ui);
+-		let format = TextFormat::simple(font.clone(), colors.text);
++		let format = TextFormat {
++			line_height: self.leading,
++			valign: if self.leading.is_some() {
++				egui::Align::Center
++			} else {
++				egui::Align::BOTTOM
++			},
++			..TextFormat::simple(font.clone(), colors.text)
++		};
+ 		let size = emoji::inline_size(ui);
+ 		let mut job = LayoutJob::default();
+ 		job.wrap.max_width = width;
+@@ -430,7 +456,14 @@ impl Layout {
+ 				});
+ 				// One blank glyph forms an unbroken inline object, even at a row break.
+ 				// Expand its character slots below, so native selection/copy/undo use wire text.
+-				job.append(" ", 0.0, emoji::inline_format(ui, slot, size));
++				job.append(
++					" ",
++					0.0,
++					TextFormat {
++						valign: format.valign,
++						..emoji::inline_format(ui, slot, size)
++					},
++				);
+ 				self.inlines.push(Inline {
+ 					source: source..source + count,
+ 					projected,
+diff --git a/crates/ui/src/fonts.rs b/crates/ui/src/fonts.rs
+index 7f5f76ca..863a83b2 100644
+--- a/crates/ui/src/fonts.rs
++++ b/crates/ui/src/fonts.rs
+@@ -57,6 +57,17 @@ impl CustomFont {
+ 	}
+ }
+ 
++/// Whether the face is flagged bold, whatever weight it declares.
++pub fn is_bold(data: &[u8], index: u32) -> bool {
++	use skrifa::raw::TableProvider as _;
++	skrifa::FontRef::from_index(data, index)
++		.and_then(|font| font.head())
++		.is_ok_and(|head| {
++			head.mac_style()
++				.contains(skrifa::raw::tables::head::MacStyle::BOLD)
++		})
++}
++
+ /// One face as a standalone font file. A collection (`.ttc`) member is copied out with its own
+ /// table directory, so the saved copy restores without a face index.
+ pub fn standalone_face(data: &[u8], index: u32) -> Result<Vec<u8>, &'static str> {
+@@ -580,6 +591,100 @@ const NAME_FONTS: [(u32, &str, &[u8]); 14] = [
+ 	),
+ ];
+ 
++/// The expanded editor's installed faces: the family with its regular face, and its bold twin.
++const WRITING_FONTS: [(model::WritingFace, [&str; 2]); 2] = [
++	(
++		model::WritingFace::Serif,
++		["Serein Writing Serif", "Serein Writing Serif Bold"],
++	),
++	(
++		model::WritingFace::Writer,
++		["Serein Writing Writer", "Serein Writing Writer Bold"],
++	),
++];
++
++/// Families tried in order for an installed writing face; empty for the bundled ones.
++pub fn writing_families(face: model::WritingFace) -> &'static [&'static str] {
++	match face {
++		model::WritingFace::Serif => &[
++			"Literata",
++			"Charter",
++			"Bitstream Charter",
++			"Source Serif 4",
++			"Source Serif Pro",
++			"Iowan Old Style",
++			"Noto Serif",
++			"Georgia",
++			"Liberation Serif",
++			"DejaVu Serif",
++		],
++		model::WritingFace::Writer => &[
++			"iA Writer Quattro S",
++			"iA Writer Quattro V",
++			"iA Writer Duo S",
++			"iA Writer Duospace",
++		],
++		model::WritingFace::Interface | model::WritingFace::Mono => &[],
++	}
++}
++
++/// Installs the regular and bold files of `face` for [`writing_family`].
++pub fn apply_writing(ctx: &Context, face: model::WritingFace, fonts: &[CustomFont; 2]) {
++	let Some((_, names)) = WRITING_FONTS.iter().find(|(known, _)| *known == face) else {
++		return;
++	};
++	let shared =
++		ctx.data(|data| data.get_temp::<Arc<Mutex<Shared>>>(egui::Id::unique(DEFINITIONS_KEY)));
++	let Some(shared) = shared else { return };
++	let mut shared = shared.lock().expect("font definitions");
++	for ((name, font), weight) in names.iter().zip(fonts).zip([400.0, 700.0]) {
++		let mut data = font.data.clone();
++		// A static face ignores the axis; a variable one is the same file twice.
++		data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
++		shared
++			.definitions
++			.font_data
++			.insert((*name).into(), data.into());
++		shared
++			.definitions
++			.families
++			.insert(FontFamily::Name((*name).into()), vec![(*name).to_owned()]);
++	}
++	sync_name_families(&mut shared.definitions);
++	ctx.set_fonts(published(&shared));
++	ctx.request_repaint();
++}
++
++/// The family that draws `face`, or `None` while no installed family provides it.
++pub(crate) fn writing_family(ctx: &Context, face: model::WritingFace) -> Option<FontFamily> {
++	match face {
++		model::WritingFace::Interface => Some(FontFamily::Proportional),
++		model::WritingFace::Mono => Some(FontFamily::Monospace),
++		_ => {
++			let (_, [name, _]) = WRITING_FONTS.iter().find(|(known, _)| *known == face)?;
++			let family = FontFamily::Name((*name).into());
++			ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family))
++				.then_some(family)
++		}
++	}
++}
++
++/// The heavier family beside body text in `body`.
++pub(crate) fn strong_family(ctx: &Context, body: &FontFamily) -> FontFamily {
++	match body {
++		FontFamily::Name(name) => WRITING_FONTS
++			.iter()
++			.find(|(_, names)| names[0] == &**name)
++			.map_or_else(
++				|| crate::design::semibold_family(ctx),
++				|(_, names)| FontFamily::Name(names[1].into()),
++			),
++		// The code font has one weight; the strong text colour sets emphasis apart.
++		FontFamily::Monospace => FontFamily::Monospace,
++		FontFamily::Proportional => crate::design::semibold_family(ctx),
++	}
++}
++
+ /// The family for a name font, once it is active; otherwise queues its install for the next
+ /// pass and returns `None`, so this pass keeps the interface font.
+ pub(crate) fn name_family(ctx: &Context, font: u32) -> Option<FontFamily> {
+@@ -624,7 +729,9 @@ fn sync_name_families(definitions: &mut FontDefinitions) {
+ 		.get(&FontFamily::Name(crate::design::MEDIUM.into()))
+ 		.cloned()
+ 		.unwrap_or_default();
+-	for (_, name, _) in NAME_FONTS {
++	let names = NAME_FONTS.iter().map(|(_, name, _)| *name);
++	let writing = WRITING_FONTS.iter().flat_map(|(_, names)| *names);
++	for name in names.chain(writing) {
+ 		if let Some(list) = definitions.families.get_mut(&FontFamily::Name(name.into())) {
+ 			list.truncate(1);
+ 			list.extend(medium.iter().cloned());
+@@ -998,7 +1105,7 @@ fn add_fallback(definitions: &mut FontDefinitions, name: &str, data: FontData) {
+ 			.push(name.into());
+ 	}
+ 	for (family, list) in &mut definitions.families {
+-		if matches!(family, FontFamily::Name(family) if family.starts_with("Serein Name ")) {
++		if matches!(family, FontFamily::Name(family) if family.starts_with("Serein ")) {
+ 			list.push(name.into());
+ 		}
+ 	}
+diff --git a/crates/ui/src/i18n.rs b/crates/ui/src/i18n.rs
+index f4eb8494..a5c4308b 100644
+--- a/crates/ui/src/i18n.rs
++++ b/crates/ui/src/i18n.rs
+@@ -214,22 +214,28 @@ impl Language {
+ 		}
+ 	}
+ 
+-	fn load(self) -> ActiveBundle {
+-		let language = self.resolved();
+-		let resource = FluentResource::try_new(language.source().to_owned())
+-			.unwrap_or_else(|(_, errors)| panic!("invalid Fluent catalog: {errors:?}"));
+-		let mut bundle = FluentBundle::new_concurrent(vec![language.identifier().clone()]);
+-		bundle.set_formatter(Some(match language {
++	fn digit_separator(self) -> char {
++		match self.resolved() {
+ 			Self::German
+ 			| Self::Spanish
+ 			| Self::Catalan
+ 			| Self::Italian
+ 			| Self::PortugueseBrazil
+ 			| Self::Turkish
+-			| Self::Vietnamese => |value, _| format_grouped_number(value, '.'),
+-			Self::French | Self::Czech | Self::Polish | Self::Russian => {
+-				|value, _| format_grouped_number(value, '\u{00a0}')
+-			}
++			| Self::Vietnamese => '.',
++			Self::French | Self::Czech | Self::Polish | Self::Russian => '\u{00a0}',
++			_ => ',',
++		}
++	}
++
++	fn load(self) -> ActiveBundle {
++		let language = self.resolved();
++		let resource = FluentResource::try_new(language.source().to_owned())
++			.unwrap_or_else(|(_, errors)| panic!("invalid Fluent catalog: {errors:?}"));
++		let mut bundle = FluentBundle::new_concurrent(vec![language.identifier().clone()]);
++		bundle.set_formatter(Some(match language.digit_separator() {
++			'.' => |value, _| format_grouped_number(value, '.'),
++			'\u{00a0}' => |value, _| format_grouped_number(value, '\u{00a0}'),
+ 			_ => |value, _| format_grouped_number(value, ','),
+ 		}));
+ 		bundle
+@@ -383,6 +389,12 @@ pub(crate) fn current() -> Language {
+ 		.unwrap_or_default()
+ }
+ 
++/// A whole number outside a counted phrase, with the digit groups of the current language.
++pub fn number(value: usize) -> String {
++	format_grouped_number(&value.into(), current().digit_separator())
++		.unwrap_or_else(|| value.to_string())
++}
++
+ fn format_grouped_number(value: &FluentValue<'_>, separator: char) -> Option<String> {
+ 	let FluentValue::Number(number) = value else {
+ 		return None;
+diff --git a/crates/ui/src/keybinds.rs b/crates/ui/src/keybinds.rs
+index d083c634..7997a081 100644
+--- a/crates/ui/src/keybinds.rs
++++ b/crates/ui/src/keybinds.rs
+@@ -33,6 +33,7 @@ fn localized_action(action: KeybindAction) -> String {
+ 		KeybindAction::SendMessage => "lib-ime-updates-text-send-message",
+ 		KeybindAction::InsertNewLine => "keybinds-action-insert-new-line",
+ 		KeybindAction::EditLastMessage => "keybinds-action-edit-last-message",
++		KeybindAction::OpenExpandedEditor => "expanded-editor-title",
+ 		KeybindAction::Bold => "keybinds-action-bold",
+ 		KeybindAction::Italic => "keybinds-action-italic",
+ 		KeybindAction::Underline => "keybinds-action-underline",
+@@ -92,6 +93,7 @@ const MESSAGES: &[KeybindAction] = &[
+ 	KeybindAction::SendMessage,
+ 	KeybindAction::InsertNewLine,
+ 	KeybindAction::EditLastMessage,
++	KeybindAction::OpenExpandedEditor,
+ ];
+ const FORMATTING: &[KeybindAction] = &[
+ 	KeybindAction::Bold,
+@@ -893,7 +895,7 @@ fn keeps(chord: &KeyChord, modifiers: Modifiers) -> bool {
+ 		&& (!needs(model::keybinds::ALT) || modifiers.alt)
+ }
+ 
+-fn chord_parts(chord: &KeyChord) -> Vec<String> {
++pub(crate) fn chord_parts(chord: &KeyChord) -> Vec<String> {
+ 	let mut parts: Vec<String> = Vec::new();
+ 	if chord.modifiers & model::keybinds::PRIMARY != 0 {
+ 		parts.push(
+@@ -1279,6 +1281,7 @@ mod tests {
+ 						KeybindAction::SendMessage => "lib-ime-updates-text-send-message",
+ 						KeybindAction::InsertNewLine => "keybinds-action-insert-new-line",
+ 						KeybindAction::EditLastMessage => "keybinds-action-edit-last-message",
++						KeybindAction::OpenExpandedEditor => "expanded-editor-title",
+ 						KeybindAction::Bold => "keybinds-action-bold",
+ 						KeybindAction::Italic => "keybinds-action-italic",
+ 						KeybindAction::Underline => "keybinds-action-underline",
+diff --git a/crates/ui/src/lib.rs b/crates/ui/src/lib.rs
+index 54caabc8..65c2be06 100644
+--- a/crates/ui/src/lib.rs
++++ b/crates/ui/src/lib.rs
+@@ -45,6 +45,7 @@ mod recovery_demo;
+ pub use recovery_demo::check as debug_resume_send_check;
+ pub mod design;
+ mod embeds;
++pub mod expanded_editor;
+ mod extension_account_actions;
+ mod extension_actions;
+ mod extension_admin_actions;
+@@ -850,6 +851,7 @@ pub struct MessagingUi {
+ 	ime_enter: Option<egui::Event>,
+ 	/// The composer claimed Tab last frame, so egui left it in the input for a suggestion menu.
+ 	composer_claims_tab: bool,
++	pub expanded_editor: expanded_editor::ExpandedEditor,
+ 	mention_menu: mentions::Menu,
+ 	timestamp_picker: timestamp_picker::Picker,
+ 	slash_commands: slash_commands::Menu,
+@@ -1275,6 +1277,13 @@ impl MessagingUi {
+ 	pub fn preview_forum_layout(&mut self, layout: model::forum::Layout) {
+ 		self.forum.preview_layout(layout);
+ 	}
++	/// Whether app, server or channel settings or the inbox covers the window.
++	fn any_settings_open(&self) -> bool {
++		self.settings.open
++			|| self.server_settings.is_open()
++			|| self.channel_menu.is_open()
++			|| self.inbox.is_open()
++	}
+ 	/// Fixture-only: open the settings dialog of `channel` at startup.
+ 	#[cfg(any(test, feature = "demo"))]
+ 	pub fn preview_channel_settings(&mut self, channel: Id, generation: u64) {
+@@ -5032,6 +5041,7 @@ impl MessagingUi {
+ 			&& self.attachment_files.len() + self.attachment_loading < 10;
+ 		let can_create_poll =
+ 			!editing_here && self.slash_commands.active.is_none() && state.can_create_poll(channel);
++		let can_expand = self.can_expand_composer(state, channel);
+ 		let application_command = !editing_here && self.slash_commands.active.is_some();
+ 		let can_send = if let Some((edit_channel, message)) = editing_key {
+ 			state.freshness == Freshness::Fresh
+@@ -5100,7 +5110,7 @@ impl MessagingUi {
+                         None
+                     } else {
+                         Some(ui
+-                            .add_enabled_ui(can_attach || can_create_poll, |ui| {
++                            .add_enabled_ui(can_attach || can_create_poll || can_expand, |ui| {
+                                 icons::button(ui, icons::Icon::Attach, 28.0, &crate::i18n::translate("lib-ime-updates-text-attach-files"))
+                             })
+                             .inner
+@@ -5153,6 +5163,13 @@ impl MessagingUi {
+                                 {
+                                     self.poll_creator.open(state, channel);
+                                 }
++                                if menu::Item::key("expanded-editor-title")
++                                    .icon(icons::Icon::Pencil)
++                                    .enabled(can_expand)
++                                    .pick(ui)
++                                {
++                                    self.expand_composer(ui.ctx(), state, channel);
++                                }
+                             });
+                     }
+                     });
+@@ -5415,17 +5432,7 @@ impl MessagingUi {
+                                 .and_then(|state| state.cursor.char_range())
+                                 .is_some_and(|range| composer_text::paragraph_rtl(draft, range.primary.index.0))
+                         {
+-                            ctx.input_mut(|input| {
+-                                for event in &mut input.events {
+-                                    if let egui::Event::Key { key, .. } = event {
+-                                        *key = match *key {
+-                                            egui::Key::ArrowLeft => egui::Key::ArrowRight,
+-                                            egui::Key::ArrowRight => egui::Key::ArrowLeft,
+-                                            other => other,
+-                                        };
+-                                    }
+-                                }
+-                            });
++                            composer_text::swap_arrows(ctx);
+                         }
+                         let mut output = egui::ScrollArea::vertical()
+                             .id_salt((composer_id, channel, editing_key))
+@@ -6499,10 +6506,7 @@ impl MessagingUi {
+ 		self.keybinds_shortcut(&ctx);
+ 		self.settings_shortcuts(&ctx);
+ 		self.theme_preview_navigation(ui);
+-		let settings_open = self.settings.open
+-			|| self.server_settings.is_open()
+-			|| self.channel_menu.is_open()
+-			|| self.inbox.is_open();
++		let settings_open = self.any_settings_open();
+ 		self.extensions.begin_theme_editor_frame();
+ 		if self.settings.open {
+ 			self.show_settings(&ctx, state, &mut commands);
+@@ -6594,6 +6598,15 @@ impl MessagingUi {
+ 		);
+ 		let colors = crate::design::palette(ui);
+ 		let background = crate::design::window_palette(ui);
++		let shortcut = !settings_open
++			&& !self.switcher.is_open()
++			&& !self.ime_active
++			&& self.keybind_capture.is_none()
++			&& ctx.input(|input| input.focused)
++			&& ctx.memory(|memory| memory.top_modal_layer().is_none());
++		self.sync_expanded_editor(&ctx, state, shortcut);
++		// The editor keeps the conversation it writes to; navigation waits until it closes.
++		let settings_open = settings_open || self.expanded_editor.is_open();
+ 		if !settings_open
+ 			&& !self.switcher.is_open()
+ 			&& !self.ime_active
+@@ -6684,8 +6697,8 @@ impl MessagingUi {
+ 		if self.shows_title_bar() {
+ 			self.title_bar(ui, state, &mut commands, &title);
+ 		}
+-		// A server's onboarding or a plugin's declarative interface stands in for the navigation,
+-		// conversation and member panes; the dialogs above and the overlays after the panes still run.
++		// A server's onboarding, a plugin's declarative interface or the expanded editor stands in
++		// for the navigation, conversation and member panes; the dialogs above and the overlays after the panes still run.
+ 		let joining = self
+ 			.onboarding
+ 			.sync(state, &mut self.guild, &mut commands)
+@@ -6694,7 +6707,8 @@ impl MessagingUi {
+ 			self.poll_server_page(state, &mut commands);
+ 		}
+ 		let interface = self.plugin_interface.clone().filter(|_| !joining);
+-		if joining || interface.is_some() {
++		let writing = !joining && self.expanded_editor.is_open();
++		if joining || interface.is_some() || writing {
+ 			// The replaced panes have no conversation header or search pane, so an open
+ 			// search would leave an orphaned overlay and pending results behind.
+ 			self.search.close();
+@@ -6705,8 +6719,11 @@ impl MessagingUi {
+ 			// invisibly and keep the settings-open gate shut, so it closes here.
+ 			self.channel_menu.close_dialog(state);
+ 			// This layout never shows the forum pane, so a forum reopens with its defaults.
+-			self.forum.leave();
++			if !writing {
++				self.forum.leave();
++			}
+ 			match interface {
++				_ if writing => self.show_expanded_editor(ui, state, &mut commands),
+ 				Some(interface) => {
+ 					self.show_plugin_interface(ui, state, &mut commands, &interface);
+ 				}
+diff --git a/crates/ui/src/markdown.rs b/crates/ui/src/markdown.rs
+index b9e1396b..2ce0021f 100644
+--- a/crates/ui/src/markdown.rs
++++ b/crates/ui/src/markdown.rs
+@@ -4230,7 +4230,7 @@ impl Formatted {
+ 				FontId::monospace(size)
+ 			} else if style.strong {
+ 				// egui has no synthetic bold: emphasis comes from the bundled heavier face.
+-				FontId::new(size, crate::design::semibold_family(ui.ctx()))
++				FontId::new(size, crate::fonts::strong_family(ui.ctx(), &body.family))
+ 			} else {
+ 				FontId::new(size, body.family)
+ 			},
+diff --git a/crates/ui/src/mentions.rs b/crates/ui/src/mentions.rs
+index 99204013..0433f060 100644
+--- a/crates/ui/src/mentions.rs
++++ b/crates/ui/src/mentions.rs
+@@ -955,7 +955,8 @@ impl Menu {
+ 			None
+ 		})
+ 	}
+-	/// Float the suggestions above `anchor` (the composer frame) so the input never grows.
++	/// Float the suggestions above `anchor` (the composer frame or the line being written) so the
++	/// input never grows.
+ 	pub fn show(
+ 		&mut self,
+ 		ui: &mut egui::Ui,
+@@ -978,7 +979,14 @@ impl Menu {
+ 		let x = anchor
+ 			.left()
+ 			.clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));
+-		let y = (anchor.top() - 8.0 - height).max(bounds.top());
++		// At the top of the window the list would cover the line being written.
++		let y = if anchor.top() - 8.0 - height < bounds.top()
++			&& anchor.bottom() + 8.0 + height <= bounds.bottom()
++		{
++			anchor.bottom() + 8.0
++		} else {
++			(anchor.top() - 8.0 - height).max(bounds.top())
++		};
+ 		let header = match self.kind {
+ 			Some(Kind::Game) => {
+ 				crate::i18n::translate_args("game-mentions-header", &[("query", &self.query)])
+@@ -1044,6 +1052,8 @@ impl Menu {
+ 						egui::ScrollArea::vertical()
+ 							.id_salt(("composer-autocomplete", self.kind, &self.query))
+ 							.max_height(rows * ROW)
++							// The default minimum would cover the line below a single row.
++							.min_scrolled_height(0.0)
+ 							.auto_shrink([false, false])
+ 							.show(ui, |ui| {
+ 								ui.set_width(width - 2.0);
+diff --git a/crates/ui/src/timeline.rs b/crates/ui/src/timeline.rs
+index c77c6ed4..eeebc357 100644
+--- a/crates/ui/src/timeline.rs
++++ b/crates/ui/src/timeline.rs
+@@ -640,7 +640,7 @@ fn snowflake_seconds(id: Id) -> i64 {
+ 	((id.0 >> 22) / 1000) as i64
+ }
+ 
+-fn timestamp(id: Id) -> time::OffsetDateTime {
++pub(crate) fn timestamp(id: Id) -> time::OffsetDateTime {
+ 	crate::local_time::local(
+ 		time::OffsetDateTime::from_unix_timestamp(snowflake_seconds(id) + 1_420_070_400)
+ 			.expect("snowflake timestamp is in range"),
